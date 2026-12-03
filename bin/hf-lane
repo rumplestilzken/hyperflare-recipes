@@ -10,6 +10,7 @@
 #
 #   bin/hf-lane check            prerequisites, no changes
 #   bin/hf-lane build            build both images on spark1 and ship them
+#   bin/hf-lane build --prepare-only   rebuild and ship only the prepare image
 #   bin/hf-lane pair             pair the node agents (once)
 #   bin/hf-lane up [--dry-run]   agents, then the serving group, then wait for /health
 #   bin/hf-lane down             stop the group, then the agents
@@ -184,6 +185,8 @@ REMOTE
 cmd_build() {
     need_env
     require_controller
+    local only_prepare=0
+    [[ ${1:-} == --prepare-only ]] && only_prepare=1
     local builder=${BUILD_HOST:-${NODES[0]}}
     local builder_arch build_sub ctx
     builder_arch=$(on_node "$builder" uname -m)
@@ -198,33 +201,42 @@ cmd_build() {
     tar -C "$ROOT" --exclude=./.git --exclude=./.venv --exclude=__pycache__ --exclude='*.pyc' -cf - . \
         | on_node "$builder" "tar -x -C $ctx"
 
-    say "build" "serve image ($builder_arch)"
-    on_node "$builder" docker $build_sub --network host -f "$ctx/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
-        --build-arg "FLARE_REF=${FLARE_REF:-main}" "$ctx"
+    if (( ! only_prepare )); then
+        say "build" "serve image ($builder_arch)"
+        on_node "$builder" docker $build_sub --network host -f "$ctx/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
+            --build-arg "FLARE_REF=${FLARE_REF:-main}" "$ctx"
+    fi
 
     say "build" "prepare image (slow: torch + flashinfer)"
     on_node "$builder" docker $build_sub --network host -f "$ctx/docker/Dockerfile.prepare" -t "$PREPARE_IMAGE" "$ctx"
 
-    for image in "$PREPARE_IMAGE" "$SERVE_IMAGE"; do
+    # Ship what was built. Save ONCE on the builder and fan the tar out to every
+    # worker in parallel: three concurrent `docker save`s of the same image read
+    # the same cold layers against each other and stall the streams, while a
+    # single save leaves the rest as page-cached reads. The inner ssh runs ON the
+    # builder, so the image streams builder->worker over the 100 GbE CX7 fabric
+    # in a single hop and never transits the controller. aes128-gcm is AES-NI
+    # accelerated; the default chacha20 caps a single stream at CPU speed.
+    local images=("$PREPARE_IMAGE")
+    (( only_prepare )) || images=("$PREPARE_IMAGE" "$SERVE_IMAGE")
+    for image in "${images[@]}"; do
         say "build" "shipping $image to the workers over CX7 (${CX7_SUBNET:-192.168.0}.0/24)"
+        on_node "$builder" "docker save $image -o $ctx/image.tar"
         local pids=() dst
         for node in "${NODES[@]}"; do
             [[ $node == "$builder" ]] && continue
             dst=$(cx7_ip "$node")
             info "$node via $dst"
-            # The save|load pipe and the inner ssh both execute ON the builder, so
-            # the image streams builder->worker over the 100 GbE CX7 fabric in a
-            # single hop and never transits the controller on the slow management
-            # path. StrictHostKeyChecking=accept-new trusts the CX7 address once.
-            # aes128-gcm is AES-NI accelerated; the default chacha20 caps a single
-            # ssh stream at CPU speed (~200 MB/s) well below the 100 GbE fabric.
-            ( on_node "$builder" "docker save $image | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o Ciphers=aes128-gcm@openssh.com ${SSH_USER}@${dst} docker load" >/dev/null ) &
+            ( on_node "$builder" "cat $ctx/image.tar | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o Ciphers=aes128-gcm@openssh.com ${SSH_USER}@${dst} docker load" >/dev/null ) &
             pids+=("$!")
         done
         for pid in "${pids[@]}"; do wait "$pid"; done
+        on_node "$builder" "rm -f $ctx/image.tar"
     done
 
-    if [[ $builder_arch != $(uname -m) ]]; then
+    if (( only_prepare )); then
+        CONTROLLER_IMAGE=${CONTROLLER_IMAGE:-$SERVE_IMAGE}
+    elif [[ $builder_arch != $(uname -m) ]]; then
         # Orbit control is architecture-independent and runs no ranks, so the
         # controller gets a native image rather than emulating an arm64 one.
         say "build" "controller image on $(hostname -s) ($(uname -m), no RoCE)"

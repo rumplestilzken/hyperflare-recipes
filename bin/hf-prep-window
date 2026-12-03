@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# hf-prep-window — one guarded maintenance window for the TP4 export.
+#
+# Runs on the controller (orch), like bin/hf-lane. The export needs ~78 GiB of
+# GPU memory per node on top of a 128 GiB pool; the SGLang lane already serving
+# spark1:8000 holds ~100 GiB, so the two cannot coexist ("no setting makes it
+# fit"). This script owns the whole sequence — rebuild+ship the prepare image,
+# stop the serving lane, export to a packed core, bring the flare lane up — and
+# puts the old lane back if anything after the stop fails.
+#
+#   bin/hf-prep-window                 full window (asks once before stopping)
+#   bin/hf-prep-window --standin       also serve a 0.5B stand-in on spark1:8001
+#                                      and repoint Hermes at it for the window,
+#                                      so the agent stays reachable throughout
+#   bin/hf-prep-window --skip-build    image already rebuilt and shipped
+#   bin/hf-prep-window --reset-core    delete an existing CORE first (retry)
+#   bin/hf-prep-window --no-restore    leave the old lane down if the export fails
+#   bin/hf-prep-window --yes           skip the confirmation prompt
+#   bin/hf-prep-window --restore-only  just put the old lane back
+#   bin/hf-prep-window selftest        read-only preflight + script checks
+#
+# Exit codes: hf-lane prep's own code on export failure (4 = did not fit),
+# 130 user abort, 1 any other failure.
+
+set -uo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=/dev/null
+source "$ROOT/conf/lane.env"
+
+LANE=$ROOT/bin/hf-lane
+HEALTH=http://spark1:8000/health
+CONFIG=$HOME/.hermes/config.yaml
+PROD_URL=http://10.0.0.133:8000/v1
+STANDIN_URL=http://10.0.0.133:8001/v1
+STANDIN_MODEL=Qwen/Qwen2.5-0.5B-Instruct
+STANDIN_NAME=hf-standin
+STANDIN_IMAGE=${STANDIN_IMAGE:-littlecedar/dgx-spark-dsv41:canary-roce-20261022}
+STANDIN_PORT=8001
+
+STANDIN=0 SKIP_BUILD=0 RESET_CORE=0 NO_RESTORE=0 ASSUME_YES=0 RESTORE_ONLY=0
+DOWN=0 DONE=0 STANDIN_UP=0 CONFIG_FLIPPED=0
+JOB= RECIPE=
+
+say()  { printf '\033[1m%s\033[0m %s\n' "${1:-}" "${2:-}"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '\033[33mwarning\033[0m %s\n' "$*" >&2; }
+abort() { printf '\033[31mabort\033[0m %s\n' "$*" >&2; exit "${2:-1}"; }
+
+on_node() { # on_node NODE CMD — same semantics as hf-lane's (ssh from controller)
+    local node=$1; shift
+    if [[ $(hostname -s) == "$node" ]]; then bash -c "$*"; else ssh -o BatchMode=yes -o ConnectTimeout=10 "$node" "$*"; fi
+}
+
+free_gib() { on_node "$1" "awk '/MemAvailable/{printf \"%.0f\", \$2/1048576}' /proc/meminfo"; }
+
+sparkrun_status() { sparkrun status 2>/dev/null; }
+
+model_up() { curl -fsS -m 4 "$HEALTH" >/dev/null 2>&1; }
+
+wait_health() { # wait_health SECS
+    local end=$((SECONDS + $1))
+    while (( SECONDS < end )); do model_up && return 0; sleep 5; done
+    return 1
+}
+
+wait_mem() { # wait_mem — every node back over 110 GiB and no serving container
+    local end=$((SECONDS + 180)) node names
+    while (( SECONDS < end )); do
+        local blocked=0
+        for node in "${NODES[@]}"; do
+            (( $(free_gib "$node") >= 110 )) || blocked=1
+            names=$(on_node "$node" "docker ps --format '{{.Names}}'" 2>/dev/null | tr '\n' ' ')
+            [[ $names == *sparkrun_* ]] && blocked=1
+        done
+        (( blocked )) || return 0
+        sleep 5
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------- stand-in
+flip_config() { # flip_config URL — rewrite the two endpoint keys, restart gateway
+    cp -p "$CONFIG" "$CONFIG.hf-window"
+    sed -i "s|$PROD_URL|$1|g; s|$STANDIN_URL|$1|g" "$CONFIG"
+    systemctl --user restart hermes-gateway
+    CONFIG_FLIPPED=1
+}
+
+start_standin() {
+    say standin "downloading $STANDIN_MODEL onto spark1"
+    on_node spark1 "docker run --rm -v $HF_HOME:$HF_HOME -e HF_HOME=$HF_HOME --entrypoint python3 $STANDIN_IMAGE \
+        -c 'from huggingface_hub import snapshot_download; snapshot_download(\"$STANDIN_MODEL\")'" || { warn "stand-in download failed; continuing without"; return 1; }
+
+    say standin "starting $STANDIN_NAME on spark1:$STANDIN_PORT (mem-fraction 0.04)"
+    on_node spark1 "docker rm -f $STANDIN_NAME >/dev/null 2>&1; \
+        docker run -d --name $STANDIN_NAME --network host --gpus all --user 0:0 \
+        -v $HF_HOME:$HF_HOME -e HF_HOME=$HF_HOME --entrypoint python3 $STANDIN_IMAGE \
+        -m sglang.launch_server --model-path $STANDIN_MODEL --host 0.0.0.0 --port $STANDIN_PORT \
+        --served-model-name rumplestilzken/DeepSeek-V4.1-Flash --mem-fraction-static 0.04 \
+        --context-length 32768 >/dev/null"
+
+    local end=$((SECONDS + 240))
+    while (( SECONDS < end )); do
+        curl -fsS -m 3 "$STANDIN_URL/models" >/dev/null 2>&1 && break
+        sleep 5
+    done
+    curl -fsS -m 3 "$STANDIN_URL/models" >/dev/null 2>&1 || { warn "stand-in did not answer; leaving it, continuing"; return 1; }
+    STANDIN_UP=1
+    say standin "answering on $STANDIN_URL — repointing Hermes"
+    flip_config "$STANDIN_URL"
+}
+
+stop_standin() {
+    (( STANDIN_UP )) && on_node spark1 "docker rm -f $STANDIN_NAME >/dev/null 2>&1" && STANDIN_UP=0
+    if (( CONFIG_FLIPPED )); then
+        mv -f "$CONFIG.hf-window" "$CONFIG"
+        systemctl --user restart hermes-gateway
+        CONFIG_FLIPPED=0
+        say standin "Hermes repointed back at $PROD_URL"
+    fi
+}
+
+# ---------------------------------------------------------------- lane
+restore_lane() {
+    say restore "putting the SGLang lane back"
+    if [[ -n $JOB ]]; then sparkrun stop "$JOB" >/dev/null 2>&1 || true; fi
+    sparkrun run "$RECIPE" >/dev/null 2>&1 || { warn "sparkrun run failed — start it by hand"; return 1; }
+    wait_health 420 || { warn "lane not healthy after 7 min — check sparkrun status"; return 1; }
+    say restore "lane healthy on spark1:8000"
+    DOWN=0
+}
+
+finish() {
+    local rc=$?
+    if (( DOWN && ! DONE && ! NO_RESTORE )); then
+        warn "window did not finish — restoring the serving lane"
+        restore_lane
+    fi
+    if (( STANDIN_UP || CONFIG_FLIPPED )); then
+        stop_standin
+    fi
+    if (( DONE && rc )); then
+        say note "core is complete at $CORE — start the lane with: bin/hf-lane up"
+    fi
+    exit $rc
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------- preflight
+preflight() {
+    say preflight "read-only checks"
+    local node names free
+
+    command -v sparkrun >/dev/null || abort "sparkrun not on PATH"
+    [[ -x $LANE ]] || abort "$LANE missing"
+
+    local node
+    for node in "${NODES[@]}"; do
+        on_node "$node" true || abort "cannot ssh $node"
+    done
+    info "all ${#NODES[@]} nodes reachable"
+
+    if model_up; then
+        local st; st=$(sparkrun_status)
+        JOB=$(sed -n 's/.*\[\([0-9a-z_]*\)\].*/\1/p' <<<"$st" | head -1)
+        RECIPE=$(sed -n 's/^Job: *\(@[^ ]*\).*/\1/p' <<<"$st" | head -1)
+        [[ -n $JOB && -n $RECIPE ]] || abort "model answers but no sparkrun job found — cannot restore"
+        info "serving lane job $JOB ($RECIPE) — will stop, restore on failure"
+    else
+        warn "nothing answering on $HEALTH; restore-on-failure unavailable"
+    fi
+
+    local free; free=$(on_node "${NODES[0]}" "df -B1 --output=avail /home/nick | tail -1")
+    (( free > 400000000000 )) || abort "less than 400 GB free on ${NODES[0]} for the core"
+    info "disk free on ${NODES[0]}: $(( free / 1000000000 )) GB"
+
+    if on_node "${NODES[0]}" "test -e '$CORE'"; then
+        if (( RESET_CORE )); then
+            on_node "${NODES[0]}" "rm -f '$CORE'" && info "removed existing $CORE"
+        else
+            abort "$CORE exists — rerun with --reset-core to overwrite"
+        fi
+    fi
+
+    for node in "${NODES[@]}"; do
+        names=$(on_node "$node" "docker ps -a --format '{{.Names}}'" 2>/dev/null | tr '\n' ' ')
+        [[ $names == *hf-prep-* ]] && warn "stale hf-prep container on $node (prep will replace it)"
+    done
+
+    if (( STANDIN )); then
+        on_node spark1 "docker image inspect $STANDIN_IMAGE >/dev/null 2>&1" || abort "stand-in image $STANDIN_IMAGE missing"
+        info "stand-in: $STANDIN_MODEL on spark1:$STANDIN_PORT"
+    fi
+    say preflight "ok"
+}
+
+# ---------------------------------------------------------------- stages
+build_stage() {
+    say build "rebuild prepare image with liburing-dev, ship to workers"
+    "$LANE" build --prepare-only || abort "build/ship failed" 2
+    local node
+    for node in "${NODES[@]}"; do
+        local out
+        out=$(on_node "$node" "docker run --rm --entrypoint sh $PREPARE_IMAGE -c 'pkg-config --exists liburing && test -f /usr/include/liburing.h && echo URING-OK'" 2>&1)
+        [[ $out == *URING-OK* ]] || abort "liburing check failed on $node: $out" 3
+        info "$node: liburing headers present"
+    done
+    say build "ok"
+}
+
+stop_lane() {
+    if model_up; then
+        say stop "stopping the serving lane (job $JOB)"
+        sparkrun stop "$JOB" || abort "sparkrun stop failed" 4
+        DOWN=1
+    else
+        warn "lane already down"
+        DOWN=1
+    fi
+    say stop "waiting for GPU memory to drain on every node (needs >=110 GiB)"
+    wait_mem || abort "memory did not drain — lane still up?" 5
+    info "memory drained on all nodes"
+}
+
+export_stage() {
+    local log="$RUN_DIR/window.$(date +%Y%m%dT%H%M%S).log"
+    say prep "export to $CORE (hours; log $log)"
+    "$LANE" prep 2>&1 | tee "$log"
+    local rc=${PIPESTATUS[0]}
+    if (( rc )); then
+        warn "export failed (exit $rc) — peer log tails:"
+        local idx
+        for idx in 1 2 3; do
+            printf '\n--- rank %s (%s) ---\n' "$idx" "${NODES[$idx]}" >&2
+            on_node "${NODES[$idx]}" "docker logs --tail 15 ${PREP_NAME:-hf-prep}-$idx" 2>&1 | tail -15 >&2
+        done
+        abort "export failed (see $log)" "$rc"
+    fi
+    DONE=1
+    say prep "export + convert finished"
+}
+
+up_stage() {
+    say up "starting the flare lane"
+    "$LANE" up || abort "hf-lane up failed" 6
+    wait_health 420 || abort "flare lane not healthy after 7 min" 7
+    say up "flare lane healthy on spark1:8000"
+    curl -fsS -m 5 http://spark1:8000/v1/models | head -c 300; echo
+}
+
+# ---------------------------------------------------------------- main
+while (( $# )); do
+    case $1 in
+        --standin) STANDIN=1 ;;
+        --skip-build) SKIP_BUILD=1 ;;
+        --reset-core) RESET_CORE=1 ;;
+        --no-restore) NO_RESTORE=1 ;;
+        --yes|-y) ASSUME_YES=1 ;;
+        --restore-only) RESTORE_ONLY=1 ;;
+        selftest) SKIP_BUILD=1; ASSUME_YES=1; SELFTEST=1 ;;
+        -h|--help) sed -n '3,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) abort "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+if (( RESTORE_ONLY )); then
+    st=$(sparkrun_status); RECIPE=$(sed -n 's/^Job: *\(@[^ ]*\).*/\1/p' <<<"$st" | head -1)
+    [[ -n $RECIPE ]] || abort "no recipe in sparkrun status"
+    DOWN=1; restore_lane || exit 1
+    exit 0
+fi
+
+say window "preflight"
+preflight
+(( ${SELFTEST:-0} )) && { say window "selftest ok — nothing changed"; exit 0; }
+
+cat <<EOF
+
+  Ready to run the window:
+    image    rebuild prepare (liburing) and ship to ${#NODES[@]} nodes
+    stand-in $( (( STANDIN )) && echo "yes ($STANDIN_MODEL on spark1:$STANDIN_PORT)" || echo no )
+    stop     sparkrun job $JOB — the model on spark1:8000 goes DOWN
+    export   TP4 to $CORE on ${NODES[0]}, expect hours
+    then     the flare lane starts on spark1:8000 and serves the same model name
+    failure  the old lane is started again automatically$( (( NO_RESTORE )) && echo ' (DISABLED)')
+
+EOF
+if (( ! ASSUME_YES )); then
+    read -r -p "Continue? [y/N] " reply
+    [[ $reply == [yY]* ]] || abort "aborted" 130
+fi
+
+(( STANDIN )) && start_standin
+(( SKIP_BUILD )) || build_stage
+stop_lane
+export_stage
+up_stage
+stop_standin
+DONE=1
+say ok "window complete — flare lane serving spark1:8000"
