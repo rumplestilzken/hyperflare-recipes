@@ -262,13 +262,14 @@ agent_run_args() { # docker run flags shared by every node-side container
 --restart unless-stopped
 --ulimit memlock=-1 --cap-add IPC_LOCK
 --security-opt seccomp=unconfined
---device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm
+--device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm
 --gpus all
 -v ${HF_HOME}:${HF_HOME}
 -v ${CORE_DIR}:${CORE_DIR}
 -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare
 -v /home/${SSH_USER}/.cache/flare:/home/flare/.cache/flare
 --env HF_HOME=${HF_HOME}
+--env B12X_ROCE_HCA=${ROCE_HCA}
 --env HOME=/home/flare
 EOF
 }
@@ -501,11 +502,12 @@ prep_mounts() {
     cat <<EOF | tr '\n' ' '
 --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK --user 0:0
 --security-opt seccomp=unconfined
---device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --gpus all
+--device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm --gpus all
 -v ${HF_HOME}:/home/flare/.cache/huggingface
 -v /home/${SSH_USER}/.cache/flare:/home/flare/.cache/flare
 -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare
 -v ${CORE_DIR}:${CORE_DIR}
+--env B12X_ROCE_HCA=${ROCE_HCA}
 --env HOME=/home/flare
 EOF
 }
