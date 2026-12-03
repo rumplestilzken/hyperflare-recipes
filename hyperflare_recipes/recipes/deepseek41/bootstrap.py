@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -89,7 +90,14 @@ def _default_parameters() -> DeepSeek41Parameters:
             token_capacity=128,
             packed_verification=True,
             draft_prefix_selection="gpu",
-            graph_budget=64,
+            # FLARE_GRAPH_BUDGET caps the speculative graph-shape budget. Each
+            # shape materializes an operand arena that stays resident through the
+            # compile phase; the forward compiler needs 4 GiB of host memory over
+            # an 8 GiB floor to admit even one worker (compile_pool.allocate_workers),
+            # and with 79 GiB of weights per node there is no room at budget 64.
+            # Lower budgets free that room at the cost of speculative coverage.
+            # Unset keeps the recipe default.
+            graph_budget=int(os.environ.get("FLARE_GRAPH_BUDGET") or 64),
         ),
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
