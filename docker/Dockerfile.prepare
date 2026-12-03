@@ -29,7 +29,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
-RUN groupadd -g 1000 flare && useradd -u 1000 -g 1000 -m -d /home/flare -s /bin/bash flare
+RUN set -eux; \
+    if getent passwd 1000 >/dev/null; then \
+        # Ubuntu bases already own uid/gid 1000 (the `ubuntu` user); rename it so a
+        # bind mount of the host user's directory keeps its ownership.
+        usermod -l flare "$(getent passwd 1000 | cut -d: -f1)"; \
+        groupmod -n flare "$(getent group 1000 | cut -d: -f1)"; \
+        usermod -d /home/flare -m flare; \
+    else \
+        groupadd -g 1000 flare; \
+        useradd -u 1000 -g 1000 -m -d /home/flare -s /bin/bash flare; \
+    fi
 
 COPY --chown=1000:1000 . /work
 WORKDIR /work
