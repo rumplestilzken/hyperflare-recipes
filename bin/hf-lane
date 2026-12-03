@@ -456,34 +456,104 @@ cmd_bench() {
 
 # ---------------------------------------------------------------- prep
 
+# Mounts shared by every preparation container. The HF cache is mounted at the
+# container user's home so ignition's default hub_cache (~/.cache/huggingface/hub)
+# resolves to it; core_cache and kernel_cache (~/.cache/flare/...) and the
+# checkpoint token (~/.config/flare) persist to the host through their mounts;
+# $CORE_DIR is where `convert` writes the standalone core.
+prep_mounts() {
+    cat <<EOF | tr '\n' ' '
+--network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK --user 0:0
+--device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --gpus all
+-v ${HF_HOME}:/home/flare/.cache/huggingface
+-v /home/${SSH_USER}/.cache/flare:/home/flare/.cache/flare
+-v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare
+-v ${CORE_DIR}:${CORE_DIR}
+--env HOME=/home/flare
+EOF
+}
+
+ensure_token() {
+    # Multi-host preparation authenticates checkpoint and export frames with a
+    # shared token (>=32 random bytes, mode 600, identical on every host). It is
+    # separate from the Orbit identities and is not created by pairing.
+    local tok=/home/${SSH_USER}/.config/flare/agent.token
+    if on_node "${NODES[0]}" "test -s $tok"; then
+        say "prep" "checkpoint token present"
+    else
+        say "prep" "creating a shared checkpoint token on ${#NODES[@]} nodes"
+        local value
+        value=$(openssl rand -hex 32)
+        for node in "${NODES[@]}"; do
+            on_node "$node" "mkdir -p ~/.config/flare && umask 077 && printf %s $(printf %q "$value") > $tok && chmod 600 $tok"
+        done
+    fi
+}
+
 cmd_prep() {
     need_env
     require_controller
     ensure_dirs
     local ranks=${RANKS:-4} chunk=${CHUNK:-8192} conc=${MAX_CONCURRENCY}
-    say "prep" "export $ALIAS at TP$ranks chunk $chunk conc $conc"
-    say "prep" "peers join on rank zero:$(RENDEZVOUS_PORT)"
+    local rv="$(rank0):${RENDEZVOUS_PORT}"
+    local dry=0
+    [[ ${1:-} == --dry-run ]] && dry=1
+
+    local export_cmd="/work/.venv/bin/ignition export $ALIAS --ranks $ranks --rendezvous $rv --gpus 0 --max-concurrency $conc --prefill-chunk-size $chunk"
+    if (( dry )); then
+        say "prep" "DRY RUN — nothing starts"
+        echo "token:  ~/.config/flare/agent.token (>=32B, 600, identical on all nodes)"
+        for idx in $(seq 1 $((ranks-1))); do
+            echo "${NODES[$idx]}: docker run ... $PREPARE_IMAGE /work/.venv/bin/ignition join $rv --rank $idx --ranks $ranks --gpu 0"
+        done
+        echo "$(rank0): docker run ... $PREPARE_IMAGE $export_cmd"
+        echo "$(rank0): docker run ... $PREPARE_IMAGE /work/.venv/bin/ignition convert <ENTRY> --form packed --output $CORE"
+        return 0
+    fi
+
+    if on_node "$(rank0)" "test -e $(printf %q "$CORE")"; then
+        die "$CORE already exists on $(rank0); remove it or set a new CORE before re-exporting"
+    fi
+    ensure_token
+
+    say "prep" "export $ALIAS at TP$ranks, chunk $chunk, concurrency $conc"
+    say "prep" "peers join rank zero at $rv"
+
+    # Peers (ranks 1..N-1) run detached; each blocks at the rendezvous until rank
+    # zero admits it and then through the whole preparation.
+    local mounts; mounts=$(prep_mounts)
     for idx in $(seq 1 $((ranks-1))); do
         local node=${NODES[$idx]}
-        on_node "$node" bash -s <<REMOTE >"$RUN_DIR/join.$idx.log" 2>&1 &
-set -e
-docker rm -f ${PREP_NAME}-$idx >/dev/null 2>&1 || true
-docker run -d --name ${PREP_NAME}-$idx --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK \
-  --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --device nvidia.com/gpu=all \
-  -v ${HF_HOME}:${HF_HOME} -v ${CORE_DIR}:${CORE_DIR} \
-  --env HF_HOME=${HF_HOME} $PREPARE_IMAGE \
-  /work/.venv/bin/ignition join $(rank0):${RENDEZVOUS_PORT} --rank $idx --ranks $ranks
-REMOTE
+        on_node "$node" "docker rm -f ${PREP_NAME}-$idx >/dev/null 2>&1 || true; \
+            docker run -d --name ${PREP_NAME}-$idx $mounts $PREPARE_IMAGE \
+            /work/.venv/bin/ignition join $rv --rank $idx --ranks $ranks --gpu 0 >/dev/null"
+        info "$node: rank $idx joining"
     done
-    sleep 2
-    on_node "$(rank0)" docker run --rm --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK \
-        --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --device nvidia.com/gpu=all \
-        -v "$HF_HOME:$HF_HOME" -v "$CORE_DIR:$CORE_DIR" \
-        --env "HF_HOME=$HF_HOME" "$PREPARE_IMAGE" \
-        /work/.venv/bin/ignition export "$ALIAS" --ranks "$ranks" \
-        --prefill-chunk-size "$chunk" --max-concurrency "$conc" \
-        --output "$CORE" --hosts "${NODES[*]}"
-    say "ok" "core exported to $CORE"
+
+    # Rank zero runs attached so its progress and the published cache entry are
+    # captured live; the entry path is the input to the convert step.
+    local exportlog=$RUN_DIR/export.$(date +%Y%m%dT%H%M%S).log
+    say "prep" "rank zero exporting (hours); log $exportlog"
+    on_node "$(rank0)" "docker rm -f ${PREP_NAME}-0 >/dev/null 2>&1 || true; \
+        docker run --rm --name ${PREP_NAME}-0 $mounts $PREPARE_IMAGE $export_cmd" \
+        2>&1 | tee "$exportlog"
+
+    local entry
+    entry=$(grep -oP 'Exported cache entry:\s*\K.*' "$exportlog" | tail -1)
+    [[ -n $entry ]] || die "export did not report a cache entry; see $exportlog and the peer containers"
+    say "prep" "cache entry $entry"
+
+    say "prep" "converting to a standalone packed core at $CORE"
+    on_node "$(rank0)" "docker run --rm $mounts $PREPARE_IMAGE \
+        /work/.venv/bin/ignition convert $(printf %q "$entry") --form packed --output $(printf %q "$CORE")" \
+        2>&1 | tee -a "$exportlog"
+
+    for idx in $(seq 1 $((ranks-1))); do
+        on_node "${NODES[$idx]}" "docker rm -f ${PREP_NAME}-$idx >/dev/null 2>&1 || true"
+    done
+
+    on_node "$(rank0)" "test -s $(printf %q "$CORE")" || die "convert finished but $CORE is missing on $(rank0)"
+    say "ok" "core exported to $(rank0):$CORE — run bin/hf-lane up"
 }
 
 # ---------------------------------------------------------------- logs / shell
