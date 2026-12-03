@@ -190,24 +190,11 @@ cmd_build() {
         | on_node "$builder" "tar -x -C $ctx"
 
     say "build" "serve image ($builder_arch)"
-    on_node "$builder" docker $build_sub -f "$ctx/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
+    on_node "$builder" docker $build_sub --network host -f "$ctx/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
         --build-arg "FLARE_REF=${FLARE_REF:-main}" "$ctx"
 
     say "build" "prepare image (slow: torch + flashinfer)"
-    on_node "$builder" docker $build_sub -f "$ctx/docker/Dockerfile.prepare" -t "$PREPARE_IMAGE" "$ctx"
-
-    if [[ $builder_arch != $(uname -m) ]]; then
-        # Orbit control is architecture-independent and runs no ranks, so the
-        # controller gets a native image rather than emulating an arm64 one.
-        say "build" "controller image on $(hostname -s) ($(uname -m), no RoCE)"
-        if docker buildx version >/dev/null 2>&1; then
-            docker buildx build --load -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
-        else
-            docker build -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
-        fi
-    else
-        CONTROLLER_IMAGE=$SERVE_IMAGE
-    fi
+    on_node "$builder" docker $build_sub --network host -f "$ctx/docker/Dockerfile.prepare" -t "$PREPARE_IMAGE" "$ctx"
 
     for image in "$PREPARE_IMAGE" "$SERVE_IMAGE"; do
         say "build" "shipping $image to the other nodes"
@@ -219,6 +206,19 @@ cmd_build() {
         done
         for pid in "${pids[@]}"; do wait "$pid"; done
     done
+
+    if [[ $builder_arch != $(uname -m) ]]; then
+        # Orbit control is architecture-independent and runs no ranks, so the
+        # controller gets a native image rather than emulating an arm64 one.
+        say "build" "controller image on $(hostname -s) ($(uname -m), no RoCE)"
+        if docker buildx version >/dev/null 2>&1; then
+            docker buildx build --load --network host -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
+        else
+            docker build --network host -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
+        fi
+    else
+        CONTROLLER_IMAGE=$SERVE_IMAGE
+    fi
 
     on_node "$builder" "rm -rf $ctx"
     say "ok" "images built and loaded on ${#NODES[@]} nodes; controller image $CONTROLLER_IMAGE"
