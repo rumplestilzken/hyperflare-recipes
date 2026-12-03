@@ -261,6 +261,7 @@ agent_run_args() { # docker run flags shared by every node-side container
 --network host --pid host --ipc host
 --restart unless-stopped
 --ulimit memlock=-1 --cap-add IPC_LOCK
+--security-opt seccomp=unconfined
 --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm
 --gpus all
 -v ${HF_HOME}:${HF_HOME}
@@ -491,8 +492,15 @@ cmd_bench() {
 # checkpoint token (~/.config/flare) persist to the host through their mounts;
 # $CORE_DIR is where `convert` writes the standalone core.
 prep_mounts() {
+    # seccomp=unconfined: the b12x checkpoint loader's "bounce" reader uses
+    # io_uring (io_uring_setup/enter/register), which Docker's DEFAULT seccomp
+    # profile blocks -> the export dies at "Load weights" with
+    # "io_uring bounce initialization failed: Operation not permitted". The host
+    # kernel allows it (kernel.io_uring_disabled=0) and memlock is already
+    # unlimited below; only the container seccomp filter is in the way.
     cat <<EOF | tr '\n' ' '
 --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK --user 0:0
+--security-opt seccomp=unconfined
 --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --gpus all
 -v ${HF_HOME}:/home/flare/.cache/huggingface
 -v /home/${SSH_USER}/.cache/flare:/home/flare/.cache/flare
