@@ -34,6 +34,7 @@ AGENT_NAME=hf-agent
 PREP_NAME=hf-prep
 
 say()  { printf '\033[1m%s\033[0m %s\n' "${1:-}" "${2:-}"; }
+info() { printf '    %s\n' "$*"; }
 warn() { printf '\033[33mwarning\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
 
@@ -478,14 +479,22 @@ ensure_token() {
     # shared token (>=32 random bytes, mode 600, identical on every host). It is
     # separate from the Orbit identities and is not created by pairing.
     local tok=/home/${SSH_USER}/.config/flare/agent.token
-    if on_node "${NODES[0]}" "test -s $tok"; then
-        say "prep" "checkpoint token present"
+    local have_all=1
+    for node in "${NODES[@]}"; do
+        on_node "$node" "test -s $tok" || { have_all=0; break; }
+    done
+    if (( have_all )); then
+        say "prep" "checkpoint token present on all ${#NODES[@]} nodes"
     else
         say "prep" "creating a shared checkpoint token on ${#NODES[@]} nodes"
         local value
         value=$(openssl rand -hex 32)
+        # The config dir is owned by root (the agent containers created it), so the
+        # token is written by a root container with the dir mounted, like the agent.
         for node in "${NODES[@]}"; do
-            on_node "$node" "mkdir -p ~/.config/flare && umask 077 && printf %s $(printf %q "$value") > $tok && chmod 600 $tok"
+            on_node "$node" "docker run --rm --user 0:0 \
+                -v /home/${SSH_USER}/.config/flare:/cfg --env TOK=$(printf %q "$value") \
+                --entrypoint sh $SERVE_IMAGE -c 'umask 077; printf %s \"\$TOK\" > /cfg/agent.token; chmod 600 /cfg/agent.token'"
         done
     fi
 }
