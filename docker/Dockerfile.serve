@@ -19,8 +19,10 @@ ARG RUNTIME_IMAGE=ubuntu:24.04
 
 FROM ${RUST_IMAGE} AS build
 
+# protobuf-compiler supplies `protoc`, which selene's build script invokes to
+# compile its pool protocol; the build fails without it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git pkg-config libibverbs-dev librdmacm-dev libssl-dev cmake \
+        git pkg-config libibverbs-dev librdmacm-dev libssl-dev cmake protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
 ARG FLARE_REPO=https://github.com/NVIDIA/hyperflare-inference.git
