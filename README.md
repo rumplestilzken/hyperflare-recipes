@@ -104,9 +104,9 @@ procedure, container images, monitor, and bench live beside it.
 
 ```sh
 cp conf/lane.env.example conf/lane.env && $EDITOR conf/lane.env
-bin/hf-lane check && bin/hf-lane build && bin/hf-lane pair
-bin/hf-lane prep --ranks 4
-bin/hf-lane up && bin/hf-lane monitor
+bin/hf-bringup.sh check          # preflight only
+bin/hf-bringup.sh                # download, build, export, serve, monitors
+bin/hf-teardown.sh               # evidence bundle, then stop
 ```
 
 ## Licensing and contributions

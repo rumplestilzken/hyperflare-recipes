@@ -35,6 +35,27 @@ cables; on a switch, order is free.
 5. `conf/lane.env` from `conf/lane.env.example`, with `CORE` pointed at the
    exported path.
 
+## One-shot bring-up
+
+The step commands below exist for control. The consolidated path is:
+
+```sh
+bin/hf-bringup.sh check          # preflight only
+bin/hf-bringup.sh                # checkpoint, build, pair, export, agents, group, monitors, smoke
+bin/hf-teardown.sh               # evidence bundle, then stop everything
+```
+
+`hf-bringup.sh` is idempotent: a cached checkpoint, built images, an existing
+core, and running agents are reused, and only `--force-prep` rebuilds a core.
+It refuses before starting anything if a node is short on disk or memory.
+
+`hf-teardown.sh` captures what can only be read from a live lane — metrics,
+5,000-line rank logs, per-node memory pressure and kernel state, the group
+history — then stops monitors, the group, and the agents, and writes a tarred
+bundle indexed by `EVIDENCE.md` under `RUN_DIR`. Nothing is deleted;
+`--collect-only` leaves the lane running, `--keep-agents` leaves agents up for an
+immediate restart.
+
 ## Build
 
 ```sh
