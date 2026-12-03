@@ -1287,9 +1287,21 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention)
+        if torch.cuda.get_device_properties(device).is_integrated:
+            from ignition.preparation.host_memory import release_page_cache
+
+            # The b12x bounce reader just pulled the whole checkpoint through the
+            # page cache. On an integrated GPU those clean pages count against the
+            # free memory that sizes tuning scratch, graphs and KV pages, so drop
+            # them now (fadvise DONTNEED) -- otherwise "Prepare and tune kernels"
+            # dies with "no eligible configurations ... session scratch limit of 0
+            # bytes". Other recipes (qwen38, gemma4, nemotron_h) do the same here.
+            release_page_cache(manifest.shard_paths)
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
+            if torch.cuda.get_device_properties(device).is_integrated:
+                release_page_cache(dfly_manifest.shard_paths)
             dfly_identity = {
                 "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),
                 "headers": [s.header_sha256 for s in dfly_manifest.shards],
