@@ -75,6 +75,13 @@ rank0() { printf '%s' "${NODES[0]}"; }
 
 http_url() { printf 'http://%s:%s' "$(rank0)" "$HTTP_PORT"; }
 
+# The controller holds no weights and, by default, no core either. A bare path
+# would be read and staged from the controller, so name the core on rank zero
+# unless this host really has one.
+core_ref() {
+    if [[ -e $CORE ]]; then printf '%s' "$CORE"; else printf '%s:%s' "$(rank0)" "$CORE"; fi
+}
+
 require_controller() {
     [[ ${CONTROLLER_HOST:-} == "$(hostname -s)" ]] \
         || die "run from the controller host ($CONTROLLER_HOST); this is $(hostname -s)"
@@ -312,11 +319,11 @@ cmd_up() {
     say "up" "group ${GROUP_NAME:-hf-lane} on cluster sparks"
     mapfile -t flags < <(rank_args)
     if (( dry )); then
-        controller_run orbit run "$CORE" --cluster sparks --name "${GROUP_NAME:-hf-lane}" --dry-run "${flags[@]}"
+        controller_run orbit run "$(core_ref)" --cluster sparks --name "${GROUP_NAME:-hf-lane}" --dry-run "${flags[@]}"
         return
     fi
     : >"$RUN_DIR/up.log"
-    controller_run orbit run "$CORE" --cluster sparks --name "${GROUP_NAME:-hf-lane}" \
+    controller_run orbit run "$(core_ref)" --cluster sparks --name "${GROUP_NAME:-hf-lane}" \
         --detach "${flags[@]}" | tee -a "$RUN_DIR/up.log"
 
     say "up" "waiting for /health on $(rank0)"

@@ -143,8 +143,9 @@ fi
 # ---------------------------------------------------------------- 5. core
 
 step "core"
-if [[ -d $CORE ]] && (( ! FORCE_PREP )); then
-    info "core present at $CORE (--force-prep to rebuild)"
+# The core lives on rank zero; the controller is not required to have one.
+if ssh -o BatchMode=yes "$SSH_USER@${NODES[0]}" "test -d $(printf %q "$CORE")" 2>/dev/null && (( ! FORCE_PREP )); then
+    info "core present on ${NODES[0]} at $CORE (--force-prep to rebuild)"
 else
     info "exporting TP4 core, chunk ${CHUNK:-8192}, concurrency $MAX_CONCURRENCY — this is the long step"
     run "$LANE" prep --ranks 4 || die "export failed; see $RUN_DIR/join.*.log"

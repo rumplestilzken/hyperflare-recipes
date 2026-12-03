@@ -38,6 +38,12 @@ cables; on a switch, order is free.
 Preflight creates `CORE_DIR` and the agent cache on every node, and `RUN_DIR`
 here, because their absence is a missing output path rather than a fault.
 
+The controller needs neither the checkpoint nor the core. Orbit takes a core as
+`NODE:/path`, and `hf-lane` passes `spark1:$CORE` unless this host already has
+that path, so the source node reads the core in place and the controller only
+relays. A bare path would instead be staged from here, and 306 GB does not fit
+on this host's disk.
+
 The abliterated checkpoint is advertised under the base model name,
 `DeepSeek-V4.1-Flash`, so a client configured for the base keeps working when
 the lane serves abliterated weights. `/v1/models` therefore does not tell you
