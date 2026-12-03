@@ -42,6 +42,9 @@ RUN set -eux; \
         useradd -u 1000 -g 1000 -m -d /home/flare -s /bin/bash flare; \
     fi
 
+# Create the work tree owned by the build user before dropping privileges, so
+# `uv sync` can create /work/.venv. WORKDIR alone would leave /work root-owned.
+RUN install -d -o flare -g flare /work
 WORKDIR /work
 USER flare
 ENV HOME=/home/flare

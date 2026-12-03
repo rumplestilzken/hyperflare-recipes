@@ -1,0 +1,10 @@
+# Keep build contexts lean and prevent a host-built virtualenv (wrong arch) from
+# overlaying the one the image builds at /work/.venv.
+.venv
+.git
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.ruff_cache
+.mypy_cache

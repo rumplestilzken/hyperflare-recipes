@@ -195,7 +195,7 @@ cmd_build() {
 
     say "build" "staging context on $builder from $(hostname -s)"
     on_node "$builder" "rm -rf $ctx && mkdir -p $ctx"
-    tar -C "$ROOT" --exclude=./.git --exclude=__pycache__ --exclude='*.pyc' -cf - . \
+    tar -C "$ROOT" --exclude=./.git --exclude=./.venv --exclude=__pycache__ --exclude='*.pyc' -cf - . \
         | on_node "$builder" "tar -x -C $ctx"
 
     say "build" "serve image ($builder_arch)"
