@@ -34,8 +34,10 @@ WORKDIR /src
 
 # aarch64 builds include the CX7/RoCE transport by default. `--features roce` is a no-op
 # on that target and keeps an x86_64 smoke build behaving the same.
+# The workspace root has no manifest of its own, so cargo roots the target
+# directory at the member crate: flare-cli/target, not ./target.
 RUN cargo build --release --locked --manifest-path flare-cli/Cargo.toml --features roce \
-    && install -Dm0755 target/release/flare /out/flare
+    && install -Dm0755 flare-cli/target/release/flare /out/flare
 
 FROM ${RUNTIME_IMAGE}
 
