@@ -102,11 +102,15 @@ cmd_check() {
     say "controller" "$(hostname -s)"
     [[ ${CONTROLLER_HOST:-} == "$(hostname -s)" ]] || { warn "not the configured controller"; fail=1; }
     for node in "${NODES[@]}"; do
-        local out
-        if ! out=$(on_all_check "$node"); then
-            printf '%-8s \055 %s\n' "$node" "unreachable"; fail=1; continue
+        local out rc
+        out=$(on_all_check "$node"); rc=$?
+        if (( rc == 0 )); then
+            printf '%-8s %s\n' "$node" "$out"
+        elif (( rc == 2 )); then
+            printf '%-8s %s\n' "$node" "$out"; fail=1
+        else
+            printf '%-8s %s\n' "$node" "${out:-check failed}"; fail=1
         fi
-        printf '%-8s %s\n' "$node" "$out"
     done
     (( fail == 0 )) || die "preflight found problems"
     say "ok" "all nodes reachable, images present, CX7 present, checkpoints cached"
@@ -114,19 +118,30 @@ cmd_check() {
 
 on_all_check() {
     local node=$1
-    on_node "$node" bash -s <<'REMOTE'
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=8 "$SSH_USER@$node" true 2>/dev/null; then
+        echo "unreachable (ssh failed)"
+        return 2
+    fi
+    # The heredoc below is quoted, so every value it reads must arrive in the
+    # environment rather than by local expansion.
+    local prefix
+    prefix="env $(printf '%q=%q ' \
+        SERVE_IMAGE "$SERVE_IMAGE" CORE_DIR "$CORE_DIR" HF_HOME "$HF_HOME" \
+        MEM_FLOOR_GIB "${MEM_FLOOR_GIB:-6}")"
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$SSH_USER@$node" "$prefix bash -s" <<'REMOTE'
 set -u
 fails=0
 docker image inspect "$SERVE_IMAGE" >/dev/null 2>&1 || { echo -n "no serve image; "; fails=1; }
 ls /dev/infiniband/uverbs* >/dev/null 2>&1 || { echo -n "no CX7 uverbs; "; fails=1; }
 avail=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
-(( avail >= ${MEM_FLOOR_GIB:-6} )) || { echo -n "MemAvailable ${avail}G under floor; "; fails=1; }
+(( avail >= MEM_FLOOR_GIB )) || { echo -n "MemAvailable ${avail}G under floor; "; fails=1; }
 du -sm "$CORE_DIR" >/dev/null 2>&1 || { echo -n "no core dir; "; fails=1; }
 free=$(df -Pm "$CORE_DIR" | awk 'NR==2{print $4}')
 (( free >= 400000 )) || { echo -n "core dir free ${free}M; "; fails=1; }
 ls "$HF_HOME"/hub/models--rumplestilzken--DeepSeek-V4.1-Flash-1017-abliterated/snapshots/*/config.json >/dev/null 2>&1 \
     || { echo -n "checkpoint not cached; "; fails=1; }
 (( fails == 0 )) && echo "ready"
+exit "$fails"
 REMOTE
 }
 
