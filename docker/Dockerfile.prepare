@@ -57,5 +57,14 @@ ENV PATH=/home/flare/.cargo/bin:${PATH}
 # `--extra test` brings pytest; the export path needs the base install only.
 RUN uv sync --extra test --frozen
 
+# ignition spawns the native `flare` binary for the checkpoint fabric transport
+# during a multi-host export, so the prepare image needs it on PATH. Reuse the
+# one already compiled in the serve image rather than building Rust again; the
+# source tag must match SERVE_IMAGE in conf/lane.env (default hyperflare-lane:local).
+USER root
+COPY --from=hyperflare-lane:local /usr/local/bin/flare /usr/local/bin/flare
+RUN chmod 0755 /usr/local/bin/flare
+USER flare
+
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD [".venv/bin/ignition", "--help"]
