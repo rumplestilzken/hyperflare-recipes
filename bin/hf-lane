@@ -150,8 +150,14 @@ if [[ -d $CORE_DIR && -w $CORE_DIR ]]; then
 else
     echo -n "core dir missing or unwritable; "; fails=1
 fi
-ls "$HF_HOME"/hub/models--rumplestilzken--DeepSeek-V4.1-Flash-1017-abliterated/snapshots/*/config.json >/dev/null 2>&1 \
-    || { echo -n "checkpoint not cached; "; fails=1; }
+snap=$(echo "$HF_HOME"/hub/models--rumplestilzken--DeepSeek-V4.1-Flash-1017-abliterated/snapshots/*)
+if [[ -f $snap/model.safetensors.index.json ]] && [[ $(ls "$snap"/*.safetensors 2>/dev/null | wc -l) -ge 48 ]]; then
+    : # complete cache: nothing to download, so the download allowance is moot
+else
+    ls "$snap"/config.json >/dev/null 2>&1 || { echo -n "checkpoint not cached; "; fails=1; }
+    free=$(df -Pm "$HF_HOME" 2>/dev/null | awk 'NR==2{print $4}')
+    (( ${free:-0} >= 520000 )) || { echo -n "checkpoint space ${free:-0}M under 520000M; "; fails=1; }
+fi
 (( fails == 0 )) && echo "ready"
 exit "$fails"
 REMOTE
