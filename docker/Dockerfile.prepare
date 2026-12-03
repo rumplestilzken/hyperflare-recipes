@@ -42,9 +42,7 @@ RUN set -eux; \
         useradd -u 1000 -g 1000 -m -d /home/flare -s /bin/bash flare; \
     fi
 
-COPY --chown=1000:1000 . /work
 WORKDIR /work
-
 USER flare
 ENV HOME=/home/flare
 
@@ -54,7 +52,17 @@ ENV HOME=/home/flare
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.90.0
 ENV PATH=/home/flare/.cargo/bin:${PATH}
 
-# `--extra test` brings pytest; the export path needs the base install only.
+# Resolve and build every dependency (torch, the flashinfer/heliopause compiles,
+# ignition) from the lockfile ALONE, before the source tree is copied in. This
+# layer is keyed only on pyproject.toml + uv.lock, so edits to bin/, conf/, or
+# docs/ no longer invalidate the ~9-minute dependency build. `--extra test`
+# brings pytest; `--no-install-project` defers the recipe package itself.
+COPY --chown=1000:1000 pyproject.toml uv.lock /work/
+RUN uv sync --extra test --frozen --no-install-project
+
+# Now the source, then a second sync that installs only the recipe package on top
+# of the cached dependency layer — fast, and the only layer a code edit rebuilds.
+COPY --chown=1000:1000 . /work
 RUN uv sync --extra test --frozen
 
 # ignition spawns the native `flare` binary for the checkpoint fabric transport

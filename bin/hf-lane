@@ -216,7 +216,9 @@ cmd_build() {
             # the image streams builder->worker over the 100 GbE CX7 fabric in a
             # single hop and never transits the controller on the slow management
             # path. StrictHostKeyChecking=accept-new trusts the CX7 address once.
-            ( on_node "$builder" "docker save $image | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new ${SSH_USER}@${dst} docker load" >/dev/null ) &
+            # aes128-gcm is AES-NI accelerated; the default chacha20 caps a single
+            # ssh stream at CPU speed (~200 MB/s) well below the 100 GbE fabric.
+            ( on_node "$builder" "docker save $image | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o Ciphers=aes128-gcm@openssh.com ${SSH_USER}@${dst} docker load" >/dev/null ) &
             pids+=("$!")
         done
         for pid in "${pids[@]}"; do wait "$pid"; done
