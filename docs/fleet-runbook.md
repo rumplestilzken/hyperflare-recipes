@@ -71,10 +71,13 @@ bin/hf-lane check                # nothing changes; refuses on a short node
 bin/hf-lane build                # build both images on spark1, ship to peers
 ```
 
-`build` compiles the `flare` binary from `NVIDIA/hyperflare-inference` at
-`FLARE_REF` (default `main`) with the RoCE transport, and the preparation image
-with torch from the pinned cu132 index. Rebuild after either upstream moves;
-record the ref in the run note.
+`build` streams this repository to `BUILD_HOST` (default `spark1`), so the node
+needs no checkout, compiles the `flare` binary from
+`NVIDIA/hyperflare-inference` at `FLARE_REF` (default `main`) with the RoCE
+transport, builds the preparation image from the pinned cu132 index, and loads
+both on the other nodes. When the controller host is not aarch64 it also builds
+`CONTROLLER_IMAGE` natively: Orbit control runs no ranks and needs no RoCE.
+Rebuild after either upstream moves; record the ref in the run note.
 
 ## Pair, once
 

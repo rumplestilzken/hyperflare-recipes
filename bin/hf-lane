@@ -161,20 +161,53 @@ REMOTE
 cmd_build() {
     need_env
     require_controller
-    local builder=${NODES[0]}
-    say "build" "serve image on $builder"
-    on_node "$builder" docker buildx build --platform linux/arm64 \
-        -f "$ROOT/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
-        --build-arg "FLARE_REF=${FLARE_REF:-main}" --load "$ROOT"
-    say "build" "prepare image on $builder (slow: torch + flashinfer)"
-    on_node "$builder" docker buildx build --platform linux/arm64 \
-        -f "$ROOT/docker/Dockerfile.prepare" -t "$PREPARE_IMAGE" --load "$ROOT"
-    say "build" "shipping images to peers"
-    on_node "$builder" docker save "$SERVE_IMAGE" "$PREPARE_IMAGE" | \
-        tee >(ssh "$SSH_USER@${NODES[1]}" docker load >/dev/null) \
-            >(ssh "$SSH_USER@${NODES[2]}" docker load >/dev/null) \
-            >(ssh "$SSH_USER@${NODES[3]}" docker load >/dev/null) >/dev/null
-    say "ok" "images built and loaded on ${#NODES[@]} nodes"
+    local builder=${BUILD_HOST:-${NODES[0]}}
+    local builder_arch build_sub ctx
+    builder_arch=$(on_node "$builder" uname -m)
+    # Docker 29 ships without the buildx shim; the legacy builder cannot take a
+    # Dockerfile on `-f` together with a stdin context, so stage the context on
+    # the builder and build from that absolute directory either way.
+    if on_node "$builder" docker buildx version >/dev/null 2>&1; then build_sub="buildx build --load"; else build_sub="build"; fi
+    ctx="$AGENT_CACHE/build-$$"
+
+    say "build" "staging context on $builder from $(hostname -s)"
+    on_node "$builder" "rm -rf $ctx && mkdir -p $ctx"
+    tar -C "$ROOT" --exclude=./.git --exclude=__pycache__ --exclude='*.pyc' -cf - . \
+        | on_node "$builder" "tar -x -C $ctx"
+
+    say "build" "serve image ($builder_arch)"
+    on_node "$builder" docker $build_sub -f "$ctx/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
+        --build-arg "FLARE_REF=${FLARE_REF:-main}" "$ctx"
+
+    say "build" "prepare image (slow: torch + flashinfer)"
+    on_node "$builder" docker $build_sub -f "$ctx/docker/Dockerfile.prepare" -t "$PREPARE_IMAGE" "$ctx"
+
+    if [[ $builder_arch != $(uname -m) ]]; then
+        # Orbit control is architecture-independent and runs no ranks, so the
+        # controller gets a native image rather than emulating an arm64 one.
+        say "build" "controller image on $(hostname -s) ($(uname -m), no RoCE)"
+        if docker buildx version >/dev/null 2>&1; then
+            docker buildx build --load -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
+        else
+            docker build -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
+        fi
+    else
+        CONTROLLER_IMAGE=$SERVE_IMAGE
+    fi
+
+    for image in "$PREPARE_IMAGE" "$SERVE_IMAGE"; do
+        say "build" "shipping $image to the other nodes"
+        local pids=()
+        for node in "${NODES[@]}"; do
+            [[ $node == "$builder" ]] && continue
+            ( on_node "$builder" docker save "$image" | ssh "$SSH_USER@$node" docker load >/dev/null ) &
+            pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do wait "$pid"; done
+    done
+
+    on_node "$builder" "rm -rf $ctx"
+    say "ok" "images built and loaded on ${#NODES[@]} nodes; controller image $CONTROLLER_IMAGE"
 }
 
 # ---------------------------------------------------------------- agents
@@ -245,10 +278,10 @@ EOF
 
 # ---------------------------------------------------------------- up / down
 
-controller_run() { # controller_run ARGS...
+controller_run() { # controller_run ARGS...  (controller image: no GPU, no RoCE)
     docker run --rm --network host \
         -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare \
-        -e HOME=/home/flare "$SERVE_IMAGE" "$@"
+        -e HOME=/home/flare "${CONTROLLER_IMAGE:-$SERVE_IMAGE}" "$@"
 }
 
 cmd_up() {
@@ -371,7 +404,7 @@ set -e
 docker rm -f ${PREP_NAME}-$idx >/dev/null 2>&1 || true
 docker run -d --name ${PREP_NAME}-$idx --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK \
   --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --device nvidia.com/gpu=all \
-  -v ${HF_HOME}:${HF_HOME} -v ${CORE_DIR}:${CORE_DIR} -v ${ROOT}:${ROOT} \
+  -v ${HF_HOME}:${HF_HOME} -v ${CORE_DIR}:${CORE_DIR} \
   --env HF_HOME=${HF_HOME} $PREPARE_IMAGE \
   /work/.venv/bin/ignition join $(rank0):${RENDEZVOUS_PORT} --rank $idx --ranks $ranks
 REMOTE
@@ -379,7 +412,7 @@ REMOTE
     sleep 2
     on_node "$(rank0)" docker run --rm --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK \
         --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --device nvidia.com/gpu=all \
-        -v "$HF_HOME:$HF_HOME" -v "$CORE_DIR:$CORE_DIR" -v "$ROOT:$ROOT" \
+        -v "$HF_HOME:$HF_HOME" -v "$CORE_DIR:$CORE_DIR" \
         --env "HF_HOME=$HF_HOME" "$PREPARE_IMAGE" \
         /work/.venv/bin/ignition export "$ALIAS" --ranks "$ranks" \
         --prefill-chunk-size "$chunk" --max-concurrency "$conc" \
