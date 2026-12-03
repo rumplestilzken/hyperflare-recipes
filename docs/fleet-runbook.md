@@ -35,6 +35,9 @@ cables; on a switch, order is free.
 5. `conf/lane.env` from `conf/lane.env.example`, with `CORE` pointed at the
    exported path.
 
+Preflight creates `CORE_DIR` and the agent cache on every node, and `RUN_DIR`
+here, because their absence is a missing output path rather than a fault.
+
 ## One-shot bring-up
 
 The step commands below exist for control. The consolidated path is:

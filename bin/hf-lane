@@ -79,7 +79,14 @@ require_controller() {
         || die "run from the controller host ($CONTROLLER_HOST); this is $(hostname -s)"
 }
 
-ensure_dirs() { mkdir -p "$RUN_DIR" "$CORE_DIR"; }
+ensure_dirs() {
+    mkdir -p "$RUN_DIR" "$CORE_DIR" "$AGENT_CACHE" 2>/dev/null || true
+    # Output directories are preconditions of the checks, not faults, so create
+    # them on every node before anything is inspected.
+    for node in "${NODES[@]}"; do
+        on_node "$node" "mkdir -p $(printf %q "$CORE_DIR") $(printf %q "$AGENT_CACHE")" 2>/dev/null || true
+    done
+}
 
 container_up() { # container_up NODE NAME
     node_docker "$1" inspect -f '{{.State.Running}}' "$2" 2>/dev/null | grep -q true
@@ -98,6 +105,7 @@ rank_args() { # common rank flags
 
 cmd_check() {
     need_env
+    ensure_dirs
     local fail=0
     say "controller" "$(hostname -s)"
     [[ ${CONTROLLER_HOST:-} == "$(hostname -s)" ]] || { warn "not the configured controller"; fail=1; }
@@ -135,9 +143,12 @@ docker image inspect "$SERVE_IMAGE" >/dev/null 2>&1 || { echo -n "no serve image
 ls /dev/infiniband/uverbs* >/dev/null 2>&1 || { echo -n "no CX7 uverbs; "; fails=1; }
 avail=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
 (( avail >= MEM_FLOOR_GIB )) || { echo -n "MemAvailable ${avail}G under floor; "; fails=1; }
-du -sm "$CORE_DIR" >/dev/null 2>&1 || { echo -n "no core dir; "; fails=1; }
-free=$(df -Pm "$CORE_DIR" | awk 'NR==2{print $4}')
-(( free >= 400000 )) || { echo -n "core dir free ${free}M; "; fails=1; }
+if [[ -d $CORE_DIR && -w $CORE_DIR ]]; then
+    free=$(df -Pm "$CORE_DIR" 2>/dev/null | awk 'NR==2{print $4}')
+    (( ${free:-0} >= 400000 )) || { echo -n "core dir free ${free:-0}M; "; fails=1; }
+else
+    echo -n "core dir missing or unwritable; "; fails=1
+fi
 ls "$HF_HOME"/hub/models--rumplestilzken--DeepSeek-V4.1-Flash-1017-abliterated/snapshots/*/config.json >/dev/null 2>&1 \
     || { echo -n "checkpoint not cached; "; fails=1; }
 (( fails == 0 )) && echo "ready"
@@ -349,6 +360,7 @@ cmd_bench() {
 cmd_prep() {
     need_env
     require_controller
+    ensure_dirs
     local ranks=${RANKS:-4} chunk=${CHUNK:-8192} conc=${MAX_CONCURRENCY}
     say "prep" "export $ALIAS at TP$ranks chunk $chunk conc $conc"
     say "prep" "peers join on rank zero:$(RENDEZVOUS_PORT)"
