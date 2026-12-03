@@ -228,7 +228,7 @@ cmd_build() {
 
 agent_run_args() { # docker run flags shared by every node-side container
     cat <<EOF
---rm --detach --name $AGENT_NAME
+--detach --user 0:0
 --network host --pid host --ipc host
 --restart unless-stopped
 --ulimit memlock=-1 --cap-add IPC_LOCK
@@ -248,9 +248,10 @@ cmd_agent_start() {
     local accept=${ACCEPT_FIRST:-1}
     on_node "$node" bash -s <<REMOTE
 set -e
+mkdir -p "$HOME/.config/flare" "$HOME/.cache/flare"
 docker rm -f $AGENT_NAME >/dev/null 2>&1 || true
 docker rm -f ${AGENT_NAME}-init >/dev/null 2>&1 || true
-docker run -d --name ${AGENT_NAME}-init $(agent_run_args) --entrypoint /usr/local/bin/flare \
+docker run -d --name ${AGENT_NAME}-init $(agent_run_args | tr '\n' ' ') --restart no --entrypoint /usr/local/bin/flare \
     $SERVE_IMAGE agent install --listen 0.0.0.0:${AGENT_PORT} $([[ $accept == 1 ]] && echo --accept-first) \
     >/dev/null
 docker logs ${AGENT_NAME}-init 2>&1 | tail -n 20
@@ -261,8 +262,9 @@ cmd_agent_serve() {
     local node=$1
     on_node "$node" bash -s <<REMOTE
 set -e
+mkdir -p "$HOME/.config/flare" "$HOME/.cache/flare"
 docker rm -f $AGENT_NAME >/dev/null 2>&1 || true
-docker run -d --name $AGENT_NAME $(agent_run_args) $SERVE_IMAGE \
+docker run -d --name $AGENT_NAME $(agent_run_args | tr '\n' ' ') $SERVE_IMAGE \
     agent --listen 0.0.0.0:${AGENT_PORT} --core-cache ${AGENT_CACHE} >/dev/null
 REMOTE
 }
@@ -271,29 +273,47 @@ cmd_pair() {
     need_env
     require_controller
     ensure_dirs
+    local orbit=$HOME/.config/flare/orbit.toml
+    mkdir -p "$(dirname "$orbit")"
+
     say "pair" "installing agent identities on ${#NODES[@]} nodes"
     for node in "${NODES[@]}"; do
-        cmd_agent_start "$node" || die "agent install failed on $node"
+        # `agent install` also tries a systemd --user unit; there is no bus in the
+        # container, so a failed unit start is expected and not fatal.
+        cmd_agent_start "$node" || warn "$node: agent install reported a problem"
     done
     say "pair" "starting agents"
     for node in "${NODES[@]}"; do cmd_agent_serve "$node"; done
     sleep 3
-    say "pair" "pairing controller on $(hostname -s)"
-    docker run --rm --network host \
-        -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare \
-        -e HOME=/home/flare "$SERVE_IMAGE" orbit pair "${NODES[@]}"
-    cat >"$HOME/.config/flare/orbit.sparks.toml" <<EOF
-[cluster.sparks]
-nodes = ["${NODES[0]}", "${NODES[1]}", "${NODES[2]}", "${NODES[3]}"]
-EOF
-    say "pair" "wrote cluster 'sparks' to ~/.config/flare/orbit.sparks.toml"
+
+    local missing=0
+    for node in "${NODES[@]}"; do
+        grep -q "address = \"$node:$AGENT_PORT\"" "$orbit" 2>/dev/null || missing=1
+    done
+    if (( missing )); then
+        say "pair" "pairing controller on $(hostname -s)"
+        controller_run orbit pair "${NODES[@]}" || die "pairing failed"
+    else
+        say "pair" "all ${#NODES[@]} nodes already paired"
+    fi
+
+    if ! grep -q '^\[cluster\.sparks\]' "$orbit" 2>/dev/null; then
+        {
+            echo
+            echo '[cluster.sparks]'
+            printf 'nodes = ["%s", "%s", "%s", "%s"]\n' "${NODES[0]}" "${NODES[1]}" "${NODES[2]}" "${NODES[3]}"
+        } >>"$orbit"
+        say "pair" "added cluster 'sparks' to $orbit"
+    fi
     say "ok" "paired; run bin/hf-lane up"
 }
 
 # ---------------------------------------------------------------- up / down
 
 controller_run() { # controller_run ARGS...  (controller image: no GPU, no RoCE)
-    docker run --rm --network host \
+    # root inside: mounted state directories may be root-owned from an earlier
+    # run and the container user cannot chown them without sudo on the host.
+    docker run --rm --network host --user 0:0 \
         -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare \
         -e HOME=/home/flare "${CONTROLLER_IMAGE:-$SERVE_IMAGE}" "$@"
 }
