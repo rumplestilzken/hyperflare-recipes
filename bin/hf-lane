@@ -51,6 +51,14 @@ on_node() { # on_node NODE CMD...
     ssh -o BatchMode=yes -o ConnectTimeout=8 "$SSH_USER@$node" "$@"
 }
 
+cx7_ip() { # cx7_ip NODE -> the node's IPv4 on the CX7 fabric, for image shipping
+    local node=$1 sub=${CX7_SUBNET:-192.168.0} ip
+    ip=$(on_node "$node" "ip -4 -o addr show scope global | awk '{print \$4}' | cut -d/ -f1" \
+         | grep -E "^${sub//./\\.}\.[0-9]+\$" | head -1)
+    [[ -n $ip ]] || die "no ${sub}.x address on $node; set CX7_SUBNET in conf/lane.env or check the CX7 fabric"
+    printf '%s' "$ip"
+}
+
 on_all() { # on_all CMD...  (parallel; prints one block per node)
     local cmd=$1
     local pids=() nodes=()
@@ -198,11 +206,17 @@ cmd_build() {
     on_node "$builder" docker $build_sub --network host -f "$ctx/docker/Dockerfile.prepare" -t "$PREPARE_IMAGE" "$ctx"
 
     for image in "$PREPARE_IMAGE" "$SERVE_IMAGE"; do
-        say "build" "shipping $image to the other nodes"
-        local pids=()
+        say "build" "shipping $image to the workers over CX7 (${CX7_SUBNET:-192.168.0}.0/24)"
+        local pids=() dst
         for node in "${NODES[@]}"; do
             [[ $node == "$builder" ]] && continue
-            ( on_node "$builder" docker save "$image" | ssh "$SSH_USER@$node" docker load >/dev/null ) &
+            dst=$(cx7_ip "$node")
+            info "$node via $dst"
+            # The save|load pipe and the inner ssh both execute ON the builder, so
+            # the image streams builder->worker over the 100 GbE CX7 fabric in a
+            # single hop and never transits the controller on the slow management
+            # path. StrictHostKeyChecking=accept-new trusts the CX7 address once.
+            ( on_node "$builder" "docker save $image | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new ${SSH_USER}@${dst} docker load" >/dev/null ) &
             pids+=("$!")
         done
         for pid in "${pids[@]}"; do wait "$pid"; done
