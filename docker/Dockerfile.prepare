@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Preparation image: ignition + torch + b12x + the recipe tree. Used for
+# `ignition export` (kernel autotune, compile, CUDA-graph capture) and for the
+# small container that runs on rank zero to drive a multi-host export.
+#
+# Torch comes from the cu132 index the repository already pins in pyproject.toml.
+# Base tag verified to publish a linux/arm64 manifest (and amd64):
+# nvidia/cuda:13.2.0-devel-ubuntu24.04.
+#
+#   docker buildx build --platform linux/arm64 -f docker/Dockerfile.prepare \
+#       -t hyperflare-prepare:local .
+#
+# Build is slow (torch + flashinfer compile) and is expected to happen once.
+ARG CUDA_IMAGE=nvidia/cuda:13.2.0-devel-ubuntu24.04
+
+FROM ${CUDA_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON=3.12
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.12 python3.12-venv python3-pip git curl git-lfs \
+        libibverbs-dev librdmacm-dev build-essential cmake pkg-config \
+        libssl-dev ca-certificates tini tmux jq \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+
+RUN groupadd -g 1000 flare && useradd -u 1000 -g 1000 -m -d /home/flare -s /bin/bash flare
+
+COPY --chown=1000:1000 . /work
+WORKDIR /work
+
+USER flare
+ENV HOME=/home/flare
+
+# `--extra test` brings pytest; the export path needs the base install only.
+RUN uv sync --extra test --frozen
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD [".venv/bin/ignition", "--help"]

@@ -432,3 +432,31 @@
     Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
     rejected by pre-sliced draft logit indexing until selector-aware slicing
     is implemented and qualified on MiniMax M3 checkpoints.
+
+[ ] Qualify `deepseek-v4.1-flash-abliterated` at TP4 on four DGX Sparks. The
+    checkpoint declares the same architecture, geometry, dtypes, shard names and
+    index `total_size` as the base, and it differs only in the values and scales
+    of `attn.wo_b` and `ffn.shared_experts.w2`, so preparation and loading are
+    expected to be unaffected. Measure refusal rate against the base on a fixed
+    battery before adopting it as the served default; alpha was fitted on FP8
+    experts and the abliterated-1017 evidence base is SGLang-only. Close when a
+    TP4 export serves and the battery is recorded.
+
+[ ] Measure DeepSeek V4.1 engram row-cache behaviour at depth (256K, 1M) with
+    `flare_engram_*`. The 1 GiB unified-memory default is roughly 2% of each
+    rank's slice at 10M, so the hit rate and prefetch counters decide whether a
+    10M prefill is minutes or an hour of disk wait. Close when hit rate,
+    evictions, and prefetch errors are recorded at each depth.
+
+[ ] Run the 10M context ladder on DeepSeek V4.1 at concurrency 2 with
+    `--kv-cache-limit context`, after a yarn-factor-160 config patch. The
+    planner fits 12.5M at concurrency 3 and 9.4M at 4 on 120 GiB available, so
+    the 32-concurrency default bakes a ~1.18M ceiling. Quality past 1.04M is
+    unevidenced and the 512-token boundary in `PreparedEngram` is not
+    bit-identical between projection paths. Close when 2M, 4M, 8M, and 10.49M
+    records exist with needle recall at each rung.
+
+[ ] Confirm `ignition export --hosts` argument shape and multi-host preparation
+    rendezvous ports against the pinned `FLARE_REF` before the first `hf-lane
+    prep` run; the flag has moved once. `bin/hf-lane` and `docs/fleet-runbook.md`
+    assume a space-separated host list on rank zero.

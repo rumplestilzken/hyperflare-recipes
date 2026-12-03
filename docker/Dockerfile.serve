@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Serving image for the four-Spark Hyperflare lane. One image serves every role:
+# Orbit controller (on orch), node agent (one per Spark), and TP rank (spawned by
+# an agent inside its own container).
+#
+# Build on an aarch64 builder; Flux/Helios serve builds carry RoCE transport on
+# Linux aarch64 without the `roce` feature flag that x86_64 needs.
+# Base tags verified to publish linux/arm64 manifests: rust:1.90-bookworm,
+# ubuntu:24.04.
+#
+#   docker buildx build --platform linux/arm64 -f docker/Dockerfile.serve \
+#       -t hyperflare-lane:local --build-arg FLARE_REF=<sha> .
+#
+# The runtime stage carries no CUDA userspace: libcuda and the device nodes come
+# from the host through nvidia-container-toolkit.
+ARG RUST_IMAGE=rust:1.90-bookworm
+ARG RUNTIME_IMAGE=ubuntu:24.04
+
+FROM ${RUST_IMAGE} AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git pkg-config libibverbs-dev librdmacm-dev libssl-dev cmake \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG FLARE_REPO=https://github.com/NVIDIA/hyperflare-inference.git
+ARG FLARE_REF=main
+
+RUN git clone --depth 1 --branch "${FLARE_REF}" "${FLARE_REPO}" /src
+
+WORKDIR /src
+
+# aarch64 builds include the CX7/RoCE transport by default. `--features roce` is a no-op
+# on that target and keeps an x86_64 smoke build behaving the same.
+RUN cargo build --release --locked --manifest-path flare-cli/Cargo.toml --features roce \
+    && install -Dm0755 target/release/flare /out/flare
+
+FROM ${RUNTIME_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# rdma-core supplies libibverbs/librdmacm, which the RoCE proxy loads lazily only
+# for multi-host transports. Single-host smoke tests run without them.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libibverbs1 librdmacm1 ibverbs-utils rdma-core ca-certificates tini curl jq \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -g 1000 flare \
+    && useradd -u 1000 -g 1000 -m -d /home/flare -s /bin/bash flare
+
+COPY --from=build /out/flare /usr/local/bin/flare
+
+USER flare
+WORKDIR /home/flare
+
+ENV HOME=/home/flare
+ENV FLARE_CONFIG=/home/flare/.config/flare
+ENV FLARE_CACHE=/home/flare/.cache/flare
+
+# Agent listener (29900) is the only port a node must accept from the controller.
+# 29800 is the preparation rendezvous, 8000 the HTTP surface on rank zero.
+EXPOSE 29900 29800 8000
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/flare"]
+CMD ["--help"]

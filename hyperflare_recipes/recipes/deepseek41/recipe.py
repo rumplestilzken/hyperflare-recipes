@@ -265,13 +265,33 @@ RECIPE = Recipe(
             # Estimate half of backbone scale bytes saved; retain the full draft budget.
             scale_compressed_device_bytes={"csf": 298_063_988_040},
         ),
+        # Weight-level abliteration of the checkpoint above: identical shard names,
+        # sizes, tensor geometry, dtypes, and index metadata (`total_size` matches),
+        # with the refusal direction removed from `attn.wo_b` and
+        # `ffn.shared_experts.w2` values and their block scales requantized.
+        # Declaration keeps resolution offline and names the served model, so a
+        # client can tell the two weight sets apart.
+        Checkpoint(
+            alias="deepseek-v4.1-flash-abliterated",
+            repository="rumplestilzken/DeepSeek-V4.1-Flash-1017-abliterated",
+            revision="3e7ce9e71142ee821de23c87e72f97f34c374bd8",
+            architecture="DeepseekV41ForCausalLM",
+            served_model_name="DeepSeek-V4.1-Flash-1017-abliterated",
+            stored_bytes=510_286_023_000,
+            device_bytes=306_557_453_640,
+            draft_bytes=7_932_874_632,
+            scale_compressed_device_bytes={"csf": 298_063_988_040},
+        ),
     ),
     context=1048576,
     page_tokens=128,
     parameters=DeepSeek41Parameters(
         max_concurrency=32,
         max_concurrency_limit=64,
-        prefill_chunk=4096,
+        # 8192 halves the number of chunk boundaries a long prompt pays for. It
+        # also raises the prepared headroom by 512 MiB per rank
+        # (128 KiB per chunk token past 4096), which the fit charges.
+        prefill_chunk=8192,
         speculation=SpeculationParameters(
             draft_tokens=7,
             max_draft_tokens=7,

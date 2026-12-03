@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# One-command control for the four-Spark Hyperflare lane.
+#
+# Runs on the CONTROLLER host (orch) only. Every GPU process lives inside a
+# container on a Spark: one long-lived agent container per node, and TP rank
+# processes spawned by those agents. The controller container here holds the
+# Orbit controller key, the orbit file, and the group definitions.
+#
+#   bin/hf-lane check            prerequisites, no changes
+#   bin/hf-lane build            build both images on spark1 and ship them
+#   bin/hf-lane pair             pair the node agents (once)
+#   bin/hf-lane up [--dry-run]   agents, then the serving group, then wait for /health
+#   bin/hf-lane down             stop the group, then the agents
+#   bin/hf-lane status           group state, per-rank health, memory, engram counters
+#   bin/hf-lane monitor          continuous status with alert thresholds
+#   bin/hf-lane bench ...        run tools/bench_lane.py against rank zero
+#   bin/hf-lane prep --ranks 4   multi-host `ignition export` on the four nodes
+#   bin/hf-lane logs [NODE]      follow agent/rank logs
+#   bin/hf-lane shell NODE       interactive shell in a node container
+#
+# All paths, images, and thresholds come from conf/lane.env.
+
+set -Eeuo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=/dev/null
+[[ -f $ROOT/conf/lane.env ]] && source "$ROOT/conf/lane.env"
+
+CONTROL_NAME=hf-controller
+AGENT_NAME=hf-agent
+PREP_NAME=hf-prep
+
+say()  { printf '\033[1m%s\033[0m %s\n' "${1:-}" "${2:-}"; }
+warn() { printf '\033[33mwarning\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
+
+need_env() {
+    local missing=()
+    for v in NODES SSH_USER SERVE_IMAGE PREPARE_IMAGE CORE CORE_DIR HF_HOME AGENT_CACHE HTTP_PORT; do
+        [[ -n ${!v:-} ]] || missing+=("$v")
+    done
+    (( ${#missing[@]} == 0 )) || die "conf/lane.env is missing: ${missing[*]}"
+}
+
+on_node() { # on_node NODE CMD...
+    local node=$1; shift
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$SSH_USER@$node" "$@"
+}
+
+on_all() { # on_all CMD...  (parallel; prints one block per node)
+    local cmd=$1
+    local pids=() nodes=()
+    for node in "${NODES[@]}"; do
+        on_node "$node" "$cmd" >"/tmp/hf-lane.$node.$$" 2>&1 &
+        pids+=("$!"); nodes+=("$node")
+    done
+    local i=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || printf '[%s] exit %s\n' "${nodes[i]}" "$?" >&2
+        sed "s/^/[${nodes[i]}] /" "/tmp/hf-lane.${nodes[i]}.$$" 2>/dev/null || true
+        rm -f "/tmp/hf-lane.${nodes[i]}.$$"
+        ((i++))
+    done
+}
+
+node_docker() { # node_docker NODE ARGS... -> docker on that node
+    local node=$1; shift
+    on_node "$node" docker "$@"
+}
+
+rank0() { printf '%s' "${NODES[0]}"; }
+
+http_url() { printf 'http://%s:%s' "$(rank0)" "$HTTP_PORT"; }
+
+require_controller() {
+    [[ ${CONTROLLER_HOST:-} == "$(hostname -s)" ]] \
+        || die "run from the controller host ($CONTROLLER_HOST); this is $(hostname -s)"
+}
+
+ensure_dirs() { mkdir -p "$RUN_DIR" "$CORE_DIR"; }
+
+container_up() { # container_up NODE NAME
+    node_docker "$1" inspect -f '{{.State.Running}}' "$2" 2>/dev/null | grep -q true
+}
+
+rank_args() { # common rank flags
+    local args=(--host 0.0.0.0 --port "$HTTP_PORT" --max-concurrency "$MAX_CONCURRENCY")
+    [[ ${KV_CACHE_LIMIT:-memory} != memory ]] && args+=(--kv-cache-limit "$KV_CACHE_LIMIT")
+    [[ -n ${EMBEDDING_TABLE_CACHE:-} ]] && args+=(--embedding-table-cache-size "$EMBEDDING_TABLE_CACHE")
+    [[ ${MTP_DRAFT_TOKENS:-} =~ ^[0-9]+$ ]] && args+=(--mtp-draft-tokens "$MTP_DRAFT_TOKENS")
+    [[ ${ROCE_RING:-0} == 1 ]] && args+=(--roce-ring)
+    printf '%s\n' "${args[@]}"
+}
+
+# ---------------------------------------------------------------- check
+
+cmd_check() {
+    need_env
+    local fail=0
+    say "controller" "$(hostname -s)"
+    [[ ${CONTROLLER_HOST:-} == "$(hostname -s)" ]] || { warn "not the configured controller"; fail=1; }
+    for node in "${NODES[@]}"; do
+        local out
+        if ! out=$(on_all_check "$node"); then
+            printf '%-8s \055 %s\n' "$node" "unreachable"; fail=1; continue
+        fi
+        printf '%-8s %s\n' "$node" "$out"
+    done
+    (( fail == 0 )) || die "preflight found problems"
+    say "ok" "all nodes reachable, images present, CX7 present, checkpoints cached"
+}
+
+on_all_check() {
+    local node=$1
+    on_node "$node" bash -s <<'REMOTE'
+set -u
+fails=0
+docker image inspect "$SERVE_IMAGE" >/dev/null 2>&1 || { echo -n "no serve image; "; fails=1; }
+ls /dev/infiniband/uverbs* >/dev/null 2>&1 || { echo -n "no CX7 uverbs; "; fails=1; }
+avail=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
+(( avail >= ${MEM_FLOOR_GIB:-6} )) || { echo -n "MemAvailable ${avail}G under floor; "; fails=1; }
+du -sm "$CORE_DIR" >/dev/null 2>&1 || { echo -n "no core dir; "; fails=1; }
+free=$(df -Pm "$CORE_DIR" | awk 'NR==2{print $4}')
+(( free >= 400000 )) || { echo -n "core dir free ${free}M; "; fails=1; }
+ls "$HF_HOME"/hub/models--rumplestilzken--DeepSeek-V4.1-Flash-1017-abliterated/snapshots/*/config.json >/dev/null 2>&1 \
+    || { echo -n "checkpoint not cached; "; fails=1; }
+(( fails == 0 )) && echo "ready"
+REMOTE
+}
+
+# ---------------------------------------------------------------- build
+
+cmd_build() {
+    need_env
+    require_controller
+    local builder=${NODES[0]}
+    say "build" "serve image on $builder"
+    on_node "$builder" docker buildx build --platform linux/arm64 \
+        -f "$ROOT/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
+        --build-arg "FLARE_REF=${FLARE_REF:-main}" --load "$ROOT"
+    say "build" "prepare image on $builder (slow: torch + flashinfer)"
+    on_node "$builder" docker buildx build --platform linux/arm64 \
+        -f "$ROOT/docker/Dockerfile.prepare" -t "$PREPARE_IMAGE" --load "$ROOT"
+    say "build" "shipping images to peers"
+    on_node "$builder" docker save "$SERVE_IMAGE" "$PREPARE_IMAGE" | \
+        tee >(ssh "$SSH_USER@${NODES[1]}" docker load >/dev/null) \
+            >(ssh "$SSH_USER@${NODES[2]}" docker load >/dev/null) \
+            >(ssh "$SSH_USER@${NODES[3]}" docker load >/dev/null) >/dev/null
+    say "ok" "images built and loaded on ${#NODES[@]} nodes"
+}
+
+# ---------------------------------------------------------------- agents
+
+agent_run_args() { # docker run flags shared by every node-side container
+    cat <<EOF
+--rm --detach --name $AGENT_NAME
+--network host --pid host --ipc host
+--restart unless-stopped
+--ulimit memlock=-1 --cap-add IPC_LOCK
+--device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm
+--gpus all
+-v ${HF_HOME}:${HF_HOME}
+-v ${CORE_DIR}:${CORE_DIR}
+-v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare
+-v /home/${SSH_USER}/.cache/flare:/home/flare/.cache/flare
+--env HF_HOME=${HF_HOME}
+--env HOME=/home/flare
+EOF
+}
+
+cmd_agent_start() {
+    local node=$1
+    local accept=${ACCEPT_FIRST:-1}
+    on_node "$node" bash -s <<REMOTE
+set -e
+docker rm -f $AGENT_NAME >/dev/null 2>&1 || true
+docker rm -f ${AGENT_NAME}-init >/dev/null 2>&1 || true
+docker run -d --name ${AGENT_NAME}-init $(agent_run_args) --entrypoint /usr/local/bin/flare \
+    $SERVE_IMAGE agent install --listen 0.0.0.0:${AGENT_PORT} $([[ $accept == 1 ]] && echo --accept-first) \
+    >/dev/null
+docker logs ${AGENT_NAME}-init 2>&1 | tail -n 20
+REMOTE
+}
+
+cmd_agent_serve() {
+    local node=$1
+    on_node "$node" bash -s <<REMOTE
+set -e
+docker rm -f $AGENT_NAME >/dev/null 2>&1 || true
+docker run -d --name $AGENT_NAME $(agent_run_args) $SERVE_IMAGE \
+    agent --listen 0.0.0.0:${AGENT_PORT} --core-cache ${AGENT_CACHE} >/dev/null
+REMOTE
+}
+
+cmd_pair() {
+    need_env
+    require_controller
+    ensure_dirs
+    say "pair" "installing agent identities on ${#NODES[@]} nodes"
+    for node in "${NODES[@]}"; do
+        cmd_agent_start "$node" || die "agent install failed on $node"
+    done
+    say "pair" "starting agents"
+    for node in "${NODES[@]}"; do cmd_agent_serve "$node"; done
+    sleep 3
+    say "pair" "pairing controller on $(hostname -s)"
+    docker run --rm --network host \
+        -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare \
+        -e HOME=/home/flare "$SERVE_IMAGE" orbit pair "${NODES[@]}"
+    cat >"$HOME/.config/flare/orbit.sparks.toml" <<EOF
+[cluster.sparks]
+nodes = ["${NODES[0]}", "${NODES[1]}", "${NODES[2]}", "${NODES[3]}"]
+EOF
+    say "pair" "wrote cluster 'sparks' to ~/.config/flare/orbit.sparks.toml"
+    say "ok" "paired; run bin/hf-lane up"
+}
+
+# ---------------------------------------------------------------- up / down
+
+controller_run() { # controller_run ARGS...
+    docker run --rm --network host \
+        -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare \
+        -e HOME=/home/flare "$SERVE_IMAGE" "$@"
+}
+
+cmd_up() {
+    need_env
+    require_controller
+    ensure_dirs
+    local dry=0
+    [[ ${1:-} == --dry-run ]] && dry=1
+
+    say "up" "agents"
+    for node in "${NODES[@]}"; do
+        container_up "$node" "$AGENT_NAME" || cmd_agent_serve "$node"
+    done
+    for node in "${NODES[@]}"; do
+        for _ in {1..20}; do
+            on_node "$node" bash -c "timeout 2 bash -c '</dev/tcp/127.0.0.1/${AGENT_PORT}'" 2>/dev/null && break
+            sleep 1
+        done
+    done
+
+    say "up" "group ${GROUP_NAME:-hf-lane} on cluster sparks"
+    mapfile -t flags < <(rank_args)
+    if (( dry )); then
+        controller_run orbit run "$CORE" --cluster sparks --name "${GROUP_NAME:-hf-lane}" --dry-run "${flags[@]}"
+        return
+    fi
+    : >"$RUN_DIR/up.log"
+    controller_run orbit run "$CORE" --cluster sparks --name "${GROUP_NAME:-hf-lane}" \
+        --detach "${flags[@]}" | tee -a "$RUN_DIR/up.log"
+
+    say "up" "waiting for /health on $(rank0)"
+    for i in {1..600}; do
+        if curl -fsS --max-time 3 "$(http_url)/health" >/dev/null 2>&1; then
+            say "ok" "rank zero healthy after ${i}s"
+            curl -fsS "$(http_url)/v1/models" || true
+            return
+        fi
+        sleep 1
+    done
+    die "rank zero did not become healthy; try: bin/hf-lane logs $(rank0)"
+}
+
+cmd_down() {
+    need_env
+    require_controller
+    say "down" "stopping group"
+    controller_run orbit stop "${GROUP_NAME:-hf-lane}" || warn "no running group to stop"
+    for node in "${NODES[@]}"; do
+        node_docker "$node" rm -f "$AGENT_NAME" >/dev/null 2>&1 || true
+    done
+    say "ok" "lane stopped"
+}
+
+# ---------------------------------------------------------------- status / monitor
+
+cmd_status() {
+    need_env
+    controller_run orbit status --cluster sparks 2>/dev/null || warn "orbit status unavailable"
+    printf '\n%-8s %-8s %-10s %-8s %-9s %s\n' NODE HEALTH AVAIL_GIB CONTAINER NVRM ENGRAM_HIT
+    for node in "${NODES[@]}"; do
+        local avail nvrm health hit
+        avail=$(on_node "$node" "awk '/MemAvailable/{printf \"%.1f\", \$2/1048576}' /proc/meminfo" 2>/dev/null || echo -)
+        nvrm=$(on_node "$node" "dmesg 2>/dev/null | grep -c NV_ERR_NO_MEMORY" 2>/dev/null || echo -)
+        health=$(if [[ $node == "$(rank0)" ]]; then curl -fsS --max-time 2 "$(http_url)/health" >/dev/null 2>&1 && echo up || echo down; else echo peer; fi)
+        hit=$(if [[ $node == "$(rank0)" ]]; then
+                 curl -fsS --max-time 2 "$(http_url)/metrics?format=json" 2>/dev/null \
+                     | jq -r '[.counters[]?|select(.name=="flare_engram_cache_hits_total")|.value]|add // 0' 2>/dev/null || echo 0
+               else echo "-"; fi)
+        printf '%-8s %-8s %-10s %-8s %-9s %s\n' "$node" "$health" "$avail" \
+            "$(container_up "$node" "$AGENT_NAME" && echo agent || echo none)" "$nvrm" "$hit"
+    done
+}
+
+cmd_monitor() {
+    need_env
+    local nvrm_base=() prev_lines
+    for node in "${NODES[@]}"; do
+        nvrm_base+=("$(on_node "$node" "dmesg 2>/dev/null | grep -c NV_ERR_NO_MEMORY" 2>/dev/null || echo 0)")
+    done
+    say "monitor" "interval ${MONITOR_INTERVAL:-5}s, floor ${MEM_FLOOR_GIB}G, NVRM delta ${NVRM_DELTA_LIMIT}/min"
+    while :; do
+        printf '\n=== %s ===\n' "$(date '+%Y-%m-%d %I:%M:%S %p')"
+        local i=0
+        for node in "${NODES[@]}"; do
+            local avail nvrm delta rc
+            avail=$(on_node "$node" "awk '/MemAvailable/{printf \"%.1f\", \$2/1048576}' /proc/meminfo" 2>/dev/null) || { warn "$node unreachable"; ((i++)); continue; }
+            nvrm=$(on_node "$node" "dmesg 2>/dev/null | grep -c NV_ERR_NO_MEMORY" 2>/dev/null || echo 0)
+            delta=$(( nvrm - nvrm_base[i] )); nvrm_base[i]=$nvrm
+            rc=ok
+            awk -v a="$avail" -v f="${MEM_FLOOR_GIB:-6}" 'BEGIN{exit !(a<f)}' && { rc=ALERT; }
+            (( delta > ${NVRM_DELTA_LIMIT:-200} )) && rc=ALERT
+            printf '%-8s avail %6sG  nvrm +%-5s  %s\n' "$node" "$avail" "$delta" "$rc"
+            ((i++))
+        done
+        curl -fsS --max-time 2 "$(http_url)/health" >/dev/null 2>&1 && echo "rank0: healthy" || echo "rank0: UNREACHABLE"
+        sleep "${MONITOR_INTERVAL:-5}"
+    done
+}
+
+# ---------------------------------------------------------------- bench
+
+cmd_bench() {
+    need_env
+    python3 "$ROOT/tools/bench_lane.py" --base-url "$(http_url)" "$@"
+}
+
+# ---------------------------------------------------------------- prep
+
+cmd_prep() {
+    need_env
+    require_controller
+    local ranks=${RANKS:-4} chunk=${CHUNK:-8192} conc=${MAX_CONCURRENCY}
+    say "prep" "export $ALIAS at TP$ranks chunk $chunk conc $conc"
+    say "prep" "peers join on rank zero:$(RENDEZVOUS_PORT)"
+    for idx in $(seq 1 $((ranks-1))); do
+        local node=${NODES[$idx]}
+        on_node "$node" bash -s <<REMOTE >"$RUN_DIR/join.$idx.log" 2>&1 &
+set -e
+docker rm -f ${PREP_NAME}-$idx >/dev/null 2>&1 || true
+docker run -d --name ${PREP_NAME}-$idx --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK \
+  --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --device nvidia.com/gpu=all \
+  -v ${HF_HOME}:${HF_HOME} -v ${CORE_DIR}:${CORE_DIR} -v ${ROOT}:${ROOT} \
+  --env HF_HOME=${HF_HOME} $PREPARE_IMAGE \
+  /work/.venv/bin/ignition join $(rank0):${RENDEZVOUS_PORT} --rank $idx --ranks $ranks
+REMOTE
+    done
+    sleep 2
+    on_node "$(rank0)" docker run --rm --network host --ipc host --ulimit memlock=-1 --cap-add IPC_LOCK \
+        --device /dev/infiniband/uverbs0 --device /dev/infiniband/rdma_cm --device nvidia.com/gpu=all \
+        -v "$HF_HOME:$HF_HOME" -v "$CORE_DIR:$CORE_DIR" -v "$ROOT:$ROOT" \
+        --env "HF_HOME=$HF_HOME" "$PREPARE_IMAGE" \
+        /work/.venv/bin/ignition export "$ALIAS" --ranks "$ranks" \
+        --prefill-chunk-size "$chunk" --max-concurrency "$conc" \
+        --output "$CORE" --hosts "${NODES[*]}"
+    say "ok" "core exported to $CORE"
+}
+
+# ---------------------------------------------------------------- logs / shell
+
+cmd_logs() {
+    need_env
+    local node=${1:-$(rank0)}
+    on_node "$node" "docker logs --follow --tail 200 $AGENT_NAME"
+}
+
+cmd_shell() {
+    need_env
+    local node=${1:?usage: hf-lane shell NODE}
+    on_node "$node" docker run --rm -it --network host --pid host --ipc host \
+        --ulimit memlock=-1 --cap-add IPC_LOCK --device nvidia.com/gpu=all \
+        -v "$HF_HOME:$HF_HOME" -v "$CORE_DIR:$CORE_DIR" \
+        -v "/home/$SSH_USER/.config/flare:/home/flare/.config/flare" \
+        --entrypoint /bin/bash "$SERVE_IMAGE"
+}
+
+usage() { sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+
+main() {
+    local cmd=${1:-}; shift || true
+    case $cmd in
+        check) cmd_check "$@" ;;
+        build) cmd_build "$@" ;;
+        pair) cmd_pair "$@" ;;
+        up) cmd_up "$@" ;;
+        down) cmd_down "$@" ;;
+        status) cmd_status "$@" ;;
+        monitor) cmd_monitor "$@" ;;
+        bench) cmd_bench "$@" ;;
+        prep) cmd_prep "$@" ;;
+        logs) cmd_logs "$@" ;;
+        shell) cmd_shell "$@" ;;
+        ""|-h|--help|help) usage ;;
+        *) die "unknown command: $cmd" ;;
+    esac
+}
+
+main "$@"

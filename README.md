@@ -91,6 +91,24 @@ def main(argv=None) -> int:
     )
 ```
 
+## Local fleet lane
+
+This fork carries a four-DGX-Spark serving lane for
+`deepseek-v4.1-flash-abliterated` at TP4: the checkpoint is declared in the
+`deepseek41` recipe, the prefill chunk default is 8192, and the operating
+procedure, container images, monitor, and bench live beside it.
+
+- [Fleet runbook](docs/fleet-runbook.md) — build, pair, prepare, start, stop, watch.
+- [10M lane](docs/10m-lane.md) — the concurrency cost of a 10.49M context.
+- [Engram review](docs/engram-review.md) — what the disk-table path costs at depth.
+
+```sh
+cp conf/lane.env.example conf/lane.env && $EDITOR conf/lane.env
+bin/hf-lane check && bin/hf-lane build && bin/hf-lane pair
+bin/hf-lane prep --ranks 4
+bin/hf-lane up && bin/hf-lane monitor
+```
+
 ## Licensing and contributions
 
 Project code is licensed under [Apache 2.0](LICENSE). Contributions require the
