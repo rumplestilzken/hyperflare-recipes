@@ -504,7 +504,15 @@ cmd_prep() {
     require_controller
     ensure_dirs
     local ranks=${RANKS:-4} chunk=${CHUNK:-8192} conc=${MAX_CONCURRENCY}
-    local rv="$(rank0):${RENDEZVOUS_PORT}"
+    # The rendezvous must be a literal IPv4 (inet_aton), reachable from the peers
+    # on the fast cluster subnet. The hostname resolves to tailscale from a peer,
+    # so derive rank zero's 10.0.0.x address unless RENDEZVOUS_HOST overrides it.
+    local rv_host=${RENDEZVOUS_HOST:-}
+    if [[ -z $rv_host ]]; then
+        rv_host=$(on_node "$(rank0)" hostname -I | tr ' ' '\n' | grep -E '^10\.0\.0\.' | head -1)
+    fi
+    [[ $rv_host =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "no cluster IPv4 for $(rank0); set RENDEZVOUS_HOST in conf/lane.env"
+    local rv="$rv_host:${RENDEZVOUS_PORT}"
     local dry=0
     [[ ${1:-} == --dry-run ]] && dry=1
 
