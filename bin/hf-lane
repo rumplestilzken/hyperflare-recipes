@@ -16,6 +16,7 @@
 #   bin/hf-lane status           group state, per-rank health, memory, engram counters
 #   bin/hf-lane monitor          continuous status with alert thresholds
 #   bin/hf-lane bench ...        run tools/bench_lane.py against rank zero
+#   bin/hf-lane validate-model   probe the checkpoint path, host and container
 #   bin/hf-lane prep --ranks 4   multi-host `ignition export` on the four nodes
 #   bin/hf-lane logs [NODE]      follow agent/rank logs
 #   bin/hf-lane shell NODE       interactive shell in a node container
@@ -38,7 +39,7 @@ die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
 
 need_env() {
     local missing=()
-    for v in NODES SSH_USER SERVE_IMAGE PREPARE_IMAGE CORE CORE_DIR HF_HOME AGENT_CACHE HTTP_PORT; do
+    for v in NODES SSH_USER SERVE_IMAGE PREPARE_IMAGE CORE CORE_DIR HF_HOME AGENT_CACHE HTTP_PORT MODEL_REPO MODEL_REV; do
         [[ -n ${!v:-} ]] || missing+=("$v")
     done
     (( ${#missing[@]} == 0 )) || die "conf/lane.env is missing: ${missing[*]}"
@@ -381,6 +382,38 @@ cmd_monitor() {
     done
 }
 
+# ---------------------------------------------------------------- validate-model
+
+cmd_validate_model() {
+    need_env
+    local args=(--hf-home "$HF_HOME" --repo "$MODEL_REPO" --revision "$MODEL_REV")
+    local rc=0 passthrough=()
+    for arg in "$@"; do
+        if [[ $arg == --no-container ]]; then NO_CONTAINER=1; else passthrough+=("$arg"); fi
+    done
+
+    if ! grep -q "$MODEL_REV" "$ROOT/hyperflare_recipes/recipes/deepseek41/recipe.py"; then
+        warn "the recipe no longer declares $MODEL_REV; conf/lane.env is stale"
+    fi
+
+    say "host" "looking for the checkpoint, nothing is downloaded"
+    python3 "$ROOT/tools/validate_model.py" "${args[@]}" --where host "${passthrough[@]}" || rc=1
+
+    if [[ ${NO_CONTAINER:-0} == 1 ]]; then
+        say "container" "skipped (--no-container)"
+        return $rc
+    fi
+    if ! docker image inspect "$PREPARE_IMAGE" >/dev/null 2>&1; then
+        say "container" "skipped: $PREPARE_IMAGE is not built yet"
+        return $rc
+    fi
+    say "container" "same mount and the same probe, inside ${PREPARE_IMAGE}"
+    docker run --rm -v "$HF_HOME:$HF_HOME" -v "$ROOT/tools:/tools:ro" \
+        --entrypoint /work/.venv/bin/python "$PREPARE_IMAGE" \
+        /tools/validate_model.py "${args[@]}" --where container "${passthrough[@]}" || rc=1
+    return $rc
+}
+
 # ---------------------------------------------------------------- bench
 
 cmd_bench() {
@@ -451,6 +484,7 @@ main() {
         status) cmd_status "$@" ;;
         monitor) cmd_monitor "$@" ;;
         bench) cmd_bench "$@" ;;
+        validate-model) cmd_validate_model "$@" ;;
         prep) cmd_prep "$@" ;;
         logs) cmd_logs "$@" ;;
         shell) cmd_shell "$@" ;;

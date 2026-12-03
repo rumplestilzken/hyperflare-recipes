@@ -9,6 +9,8 @@
 #   bin/hf-bringup.sh --skip-download       checkpoint assumed cached
 #   bin/hf-bringup.sh --force-prep          re-export the core even if present
 #   bin/hf-bringup.sh --no-serve            everything up to and including agents
+#   bin/hf-bringup.sh --validate            probe the checkpoint path, host and
+#                                           container, download and build nothing
 #   bin/hf-bringup.sh --dry-run             print every remote action, run none
 #
 # Every step is idempotent: cached artifacts are reused, running agents are left
@@ -36,6 +38,7 @@ for arg in "$@"; do
         --skip-download) SKIP_DOWNLOAD=1 ;;
         --force-prep) FORCE_PREP=1 ;;
         --no-serve) NO_SERVE=1 ;;
+        --validate) VALIDATE=1 ;;
         --dry-run) DRY=1 ;;
         -h|--help) sed -n '3,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $arg" >&2; exit 2 ;;
@@ -57,6 +60,18 @@ mkdir -p "$RUN_DIR"
 printf 'bringup %s from %s\n' "$STAMP" "$(hostname -s)" >"$LOG"
 
 [[ $(hostname -s) == "$CONTROLLER_HOST" ]] || die "run on $CONTROLLER_HOST"
+
+if [[ ${VALIDATE:-0} == 1 ]]; then
+    step "validate only"
+    for node in "${NODES[@]}"; do
+        printf '\n-- %s\n' "$node"
+        ssh -o BatchMode=yes "$SSH_USER@$node" \
+            "cd $(printf %q "$ROOT") && MODEL_REPO=$MODEL_REPO MODEL_REV=$MODEL_REV \
+             HF_HOME=$HF_HOME NO_CONTAINER=1 bin/hf-lane validate-model" 2>&1 | tee -a "$LOG"
+    done
+    "$LANE" validate-model | tee -a "$LOG"
+    exit $?
+fi
 
 # ---------------------------------------------------------------- 1. preflight
 
