@@ -541,7 +541,7 @@ cmd_prep() {
     need_env
     require_controller
     ensure_dirs
-    local ranks=${RANKS:-4} chunk=${CHUNK:-8192} conc=${MAX_CONCURRENCY}
+    local ranks=${RANKS:-4} chunk=${CHUNK:-4096} conc=${MAX_CONCURRENCY}
     # The rendezvous must be a literal IPv4 (inet_aton), reachable from the peers
     # on the fast cluster subnet. The hostname resolves to tailscale from a peer,
     # so derive rank zero's 10.0.0.x address unless RENDEZVOUS_HOST overrides it.
