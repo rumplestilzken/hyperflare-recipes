@@ -72,12 +72,14 @@ RUN uv sync --extra test --frozen
 # load, so the runtime needs the Python development headers (Python.h) and the
 # liburing headers its io_uring "bounce" read executor probes for via pkg-config
 # (compiled -DB12X_HAVE_LIBURING=1; without them the export dies at Load weights
-# with "io_uring bounce support is unavailable"). Installed here, after the
-# dependency build, so adding them never invalidates the ~7-minute uv sync layer
-# above; b12x needs neither at install time.
+# with "io_uring bounce support is unavailable"). The kernel autotune/compile
+# phase then JIT-builds CUDA kernels with ninja -> needs ninja-build on PATH
+# (else "FileNotFoundError: 'ninja'" at Allocate model state). Installed here,
+# after the dependency build, so adding them never invalidates the ~7-minute
+# uv sync layer above; none are needed at install time.
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3.12-dev liburing-dev \
+        python3.12-dev liburing-dev ninja-build \
     && rm -rf /var/lib/apt/lists/*
 
 # ignition spawns the native `flare` binary for the checkpoint fabric transport
