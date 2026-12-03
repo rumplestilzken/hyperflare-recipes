@@ -98,7 +98,8 @@ def main(argv: list[str] | None = None) -> int:
             verdict = "root, no index"
         rows.append({"context": args.where, "probe": label, "path": str(path),
                      "state": verdict, "notes": notes})
-        if rank.get(verdict, 0) > rank.get(best, 0):
+        # Roots exist on any host, so they inform the report but do not decide it.
+        if verdict != "root, no index" and rank.get(verdict, 0) > rank.get(best, 0):
             best = verdict
 
     if args.json:

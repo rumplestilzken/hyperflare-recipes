@@ -63,14 +63,19 @@ printf 'bringup %s from %s\n' "$STAMP" "$(hostname -s)" >"$LOG"
 
 if [[ ${VALIDATE:-0} == 1 ]]; then
     step "validate only"
+    # Nodes carry no checkout: the probe only reads the local filesystem, so it is
+    # streamed to each node's python over stdin instead of being installed there.
+    rc=0
     for node in "${NODES[@]}"; do
-        printf '\n-- %s\n' "$node"
-        ssh -o BatchMode=yes "$SSH_USER@$node" \
-            "cd $(printf %q "$ROOT") && MODEL_REPO=$MODEL_REPO MODEL_REV=$MODEL_REV \
-             HF_HOME=$HF_HOME NO_CONTAINER=1 bin/hf-lane validate-model" 2>&1 | tee -a "$LOG"
+        printf '\n-- %s\n' "$node" | tee -a "$LOG"
+        ssh -o BatchMode=yes -o ConnectTimeout=8 "$SSH_USER@$node" \
+            "python3 - --hf-home $(printf %q "$HF_HOME") --repo $(printf %q "$MODEL_REPO") \
+             --revision $(printf %q "$MODEL_REV") --where node" \
+            <"$ROOT/tools/validate_model.py" 2>&1 | tee -a "$LOG" || rc=1
     done
-    "$LANE" validate-model | tee -a "$LOG"
-    exit $?
+    printf '\n-- controller\n' | tee -a "$LOG"
+    "$LANE" validate-model | tee -a "$LOG" || rc=1
+    exit $rc
 fi
 
 # ---------------------------------------------------------------- 1. preflight
