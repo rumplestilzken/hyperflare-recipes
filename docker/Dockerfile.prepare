@@ -65,11 +65,18 @@ RUN uv sync --extra test --frozen --no-install-project
 COPY --chown=1000:1000 . /work
 RUN uv sync --extra test --frozen
 
+# The b12x checkpoint loader JIT-compiles a native extension on first weight
+# load, so the runtime needs the Python development headers (Python.h). Installed
+# here, after the dependency build, so adding it never invalidates the ~7-minute
+# uv sync layer above; b12x does not need it at install time.
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3.12-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 # ignition spawns the native `flare` binary for the checkpoint fabric transport
 # during a multi-host export, so the prepare image needs it on PATH. Reuse the
 # one already compiled in the serve image rather than building Rust again; the
 # source tag must match SERVE_IMAGE in conf/lane.env (default hyperflare-lane:local).
-USER root
 COPY --from=hyperflare-lane:local /usr/local/bin/flare /usr/local/bin/flare
 RUN chmod 0755 /usr/local/bin/flare
 USER flare
