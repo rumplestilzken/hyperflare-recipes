@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3.12 python3.12-venv python3-pip git curl git-lfs \
         libibverbs-dev librdmacm-dev build-essential cmake pkg-config \
         libssl-dev ca-certificates tini tmux jq \
+        protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
@@ -46,6 +47,12 @@ WORKDIR /work
 
 USER flare
 ENV HOME=/home/flare
+
+# `ignition[prepare]` pulls `flare-heliopause`, a maturin/PyO3 crate that compiles
+# at install time: it needs a current toolchain (edition 2024, rustc 1.88+) and
+# `protoc` for selene's build script. Ubuntu's cargo is too old at 24.04.
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.90.0
+ENV PATH=/home/flare/.cargo/bin:${PATH}
 
 # `--extra test` brings pytest; the export path needs the base install only.
 RUN uv sync --extra test --frozen
