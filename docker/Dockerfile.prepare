@@ -69,11 +69,15 @@ COPY --chown=1000:1000 . /work
 RUN uv sync --extra test --frozen
 
 # The b12x checkpoint loader JIT-compiles a native extension on first weight
-# load, so the runtime needs the Python development headers (Python.h). Installed
-# here, after the dependency build, so adding it never invalidates the ~7-minute
-# uv sync layer above; b12x does not need it at install time.
+# load, so the runtime needs the Python development headers (Python.h) and the
+# liburing headers its io_uring "bounce" read executor probes for via pkg-config
+# (compiled -DB12X_HAVE_LIBURING=1; without them the export dies at Load weights
+# with "io_uring bounce support is unavailable"). Installed here, after the
+# dependency build, so adding them never invalidates the ~7-minute uv sync layer
+# above; b12x needs neither at install time.
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3.12-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.12-dev liburing-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # ignition spawns the native `flare` binary for the checkpoint fabric transport
