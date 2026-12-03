@@ -62,8 +62,8 @@ def build_prompt(tokens: int, rng: random.Random, needle: str | None) -> str:
     return f"{body}\n\nReply with the single word OK."
 
 
-def count_tokens(base: str, text: str, timeout: float) -> int | None:
-    payload = json.dumps({"model": "x", "messages": [{"role": "user", "content": text}]}).encode()
+def count_tokens(base: str, text: str, timeout: float, model: str) -> int | None:
+    payload = json.dumps({"model": model, "messages": [{"role": "user", "content": text}]}).encode()
     req = urllib.request.Request(
         f"{base}/v1/messages/count_tokens", data=payload,
         headers={"content-type": "application/json"}, method="POST")
@@ -78,10 +78,10 @@ def count_tokens(base: str, text: str, timeout: float) -> int | None:
     return None
 
 
-def stream_once(base: str, prompt: str, max_tokens: int, timeout: float) -> dict:
+def stream_once(base: str, prompt: str, max_tokens: int, timeout: float, model: str) -> dict:
     """One streaming request. Returns timings and the generated text."""
     payload = json.dumps({
-        "model": "x",
+        "model": model,
         "prompt": prompt,
         "max_tokens": max_tokens,
         "temperature": 0,
@@ -136,14 +136,14 @@ def stream_once(base: str, prompt: str, max_tokens: int, timeout: float) -> dict
 def measure(base: str, tokens: int, args, rng) -> dict:
     needle = NEEDLE.format(rng.randint(100000, 999999)) if args.mode == "needle" else None
     prompt = build_prompt(tokens, rng, needle)
-    prompt_tokens = count_tokens(base, prompt, args.timeout)
+    prompt_tokens = count_tokens(base, prompt, args.timeout, args.model)
     if prompt_tokens is None and args.require_count:
         raise RuntimeError("count_tokens unavailable; pass --no-require-count to estimate")
     exact = prompt_tokens is not None
     prompt_tokens = prompt_tokens or int(len(prompt) / args.chars_per_token)
     row = {"target_tokens": tokens, "prompt_tokens": prompt_tokens, "exact_tokens": exact}
     try:
-        run = stream_once(base, prompt, args.max_tokens, args.timeout)
+        run = stream_once(base, prompt, args.max_tokens, args.timeout, args.model)
     except Exception as error:  # noqa: BLE001 - reported per rung
         row.update(error=str(error))
         return row
@@ -165,10 +165,10 @@ def measure_concurrent(base: str, tokens: int, count: int, args, rng) -> dict:
         local = random.Random(rng.random())
         needle = NEEDLE.format(local.randint(100000, 999999)) if args.mode == "needle" else None
         prompt = build_prompt(tokens, local, needle)
-        prompt_tokens = count_tokens(base, prompt, args.timeout) or int(len(prompt) / args.chars_per_token)
+        prompt_tokens = count_tokens(base, prompt, args.timeout, args.model) or int(len(prompt) / args.chars_per_token)
         barrier.wait()
         try:
-            run = stream_once(base, prompt, args.max_tokens, args.timeout)
+            run = stream_once(base, prompt, args.max_tokens, args.timeout, args.model)
         except Exception as error:  # noqa: BLE001
             with lock:
                 rows.append({"index": index, "prompt_tokens": prompt_tokens, "error": str(error)})
@@ -219,6 +219,8 @@ def print_ladder(rows: list[dict], mode: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base-url", required=True)
+    parser.add_argument("--model", default="DeepSeek-V4.1-Flash",
+                        help="served model name sent in requests")
     parser.add_argument("--mode", choices=("ladder", "single", "concurrency", "needle"), default="ladder")
     parser.add_argument("--prompt-tokens", type=int, default=8192)
     parser.add_argument("--from", dest="start", type=int, default=1024)

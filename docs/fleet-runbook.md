@@ -38,6 +38,11 @@ cables; on a switch, order is free.
 Preflight creates `CORE_DIR` and the agent cache on every node, and `RUN_DIR`
 here, because their absence is a missing output path rather than a fault.
 
+The abliterated checkpoint is advertised under the base model name,
+`DeepSeek-V4.1-Flash`, so a client configured for the base keeps working when
+the lane serves abliterated weights. `/v1/models` therefore does not tell you
+which weight set is loaded; `hf-lane status` and the core path do.
+
 ## One-shot bring-up
 
 The step commands below exist for control. The consolidated path is:

@@ -269,14 +269,15 @@ RECIPE = Recipe(
         # sizes, tensor geometry, dtypes, and index metadata (`total_size` matches),
         # with the refusal direction removed from `attn.wo_b` and
         # `ffn.shared_experts.w2` values and their block scales requantized.
-        # Declaration keeps resolution offline and names the served model, so a
-        # client can tell the two weight sets apart.
+        # Declaration keeps resolution offline. The served name matches the base
+        # checkpoint's, so a client configured for the base model does not change
+        # when the lane serves abliterated weights.
         Checkpoint(
             alias="deepseek-v4.1-flash-abliterated",
             repository="rumplestilzken/DeepSeek-V4.1-Flash-1017-abliterated",
             revision="3e7ce9e71142ee821de23c87e72f97f34c374bd8",
             architecture="DeepseekV41ForCausalLM",
-            served_model_name="DeepSeek-V4.1-Flash-1017-abliterated",
+            served_model_name="DeepSeek-V4.1-Flash",
             stored_bytes=510_286_023_000,
             device_bytes=306_557_453_640,
             draft_bytes=7_932_874_632,
