@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from os import environ
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -220,6 +221,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
+        # FLARE_KV_PAGES caps the runtime KV pool below what the plan would fill.
+        # The plan sizes pages to consume every spare byte, which leaves the
+        # forward-compiler admission (compile_pool: needs device context + worker
+        # allowance over headroom) with ~2 GiB too little; capping the pool buys
+        # that back. Unset keeps the plan's page count.
+        kv_pages=int(environ["FLARE_KV_PAGES"]) if environ.get("FLARE_KV_PAGES") else None,
         draft_checkpoint=draft_checkpoint,
         sm103=getattr(plan, "sm103", None),
     )

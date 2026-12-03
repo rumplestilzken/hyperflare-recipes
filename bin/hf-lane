@@ -508,6 +508,7 @@ prep_mounts() {
 -v /home/${SSH_USER}/.config/flare:/home/flare/.config/flare
 -v ${CORE_DIR}:${CORE_DIR}
 --env B12X_ROCE_HCA=${ROCE_HCA}
+--env FLARE_KV_PAGES=${KV_PAGES:-}
 --env HOME=/home/flare
 EOF
 }
