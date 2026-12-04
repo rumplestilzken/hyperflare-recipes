@@ -306,7 +306,12 @@ RECIPE = Recipe(
             token_capacity=128,
             packed_verification=True,
             draft_prefix_selection="gpu",
-            graph_budget=64,
+            # Authoritative plan value (overrides bootstrap._default_parameters).
+            # FLARE_GRAPH_BUDGET caps the speculative graph-shape budget; each shape's
+            # operand arena stays resident through forward compilation, and at 64 the
+            # compiler cannot get its 4 GiB over the 8 GiB host-memory floor next to
+            # 79 GiB of weights/node ("no capacity for a forward compiler"). Unset = 64.
+            graph_budget=int(environ.get("FLARE_GRAPH_BUDGET") or 64),
         ),
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
