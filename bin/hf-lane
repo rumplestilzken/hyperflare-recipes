@@ -309,6 +309,7 @@ agent_run_args() { # docker run flags shared by every node-side container
 --network host --pid host --ipc host
 --restart unless-stopped
 --ulimit memlock=-1 --cap-add IPC_LOCK
+--cap-add NET_ADMIN
 --security-opt seccomp=unconfined
 --device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm
 --gpus all
@@ -399,6 +400,19 @@ controller_run() { # controller_run ARGS...  (controller image: no GPU, no RoCE)
         -e HOME=/home/flare "${CONTROLLER_IMAGE:-$SERVE_IMAGE}" "$@"
 }
 
+mask_unused_fabric() {
+    # Serve-time only (see FABRIC_B_IF in conf/lane.env). Runs an ephemeral NET_ADMIN
+    # container per node so the host netns loses fabric B's IPv4 before flare picks a
+    # rail; NetworkManager restores it on reboot, so nothing persistent is written.
+    [[ -n ${FABRIC_B_IF:-} ]] || return 0
+    say "up" "masking ${FABRIC_B_IF} (fabric B) so serve selects fabric A"
+    for node in "${NODES[@]}"; do
+        on_node "$node" "docker run --rm --network host --user 0:0 --cap-add NET_ADMIN \
+            --entrypoint ip $SERVE_IMAGE addr flush dev $FABRIC_B_IF" >/dev/null 2>&1 \
+            || warn "$node: could not flush $FABRIC_B_IF"
+    done
+}
+
 cmd_up() {
     need_env
     require_controller
@@ -418,6 +432,7 @@ cmd_up() {
     done
 
     say "up" "group ${GROUP_NAME:-hf-lane} on cluster sparks"
+    mask_unused_fabric
     mapfile -t flags < <(rank_args)
     say "up" "resolving publisher trust"
     mapfile -t trust < <(publisher_trust_flags)

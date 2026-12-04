@@ -45,8 +45,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # rdma-core supplies libibverbs/librdmacm, which the RoCE proxy loads lazily only
 # for multi-host transports. Single-host smoke tests run without them.
+# ibverbs-providers is REQUIRED for multi-host RoCE serving: it ships the mlx5
+# provider plugin (libmlx5) and /etc/libibverbs.d/mlx5.driver. It is only a
+# Recommends of libibverbs1, so --no-install-recommends drops it and every RoCE
+# device then reads "not found" (ibv_get_device_list returns empty) — the rank
+# dies at "Connect RoCE transport". List it explicitly.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libibverbs1 librdmacm1 ibverbs-utils rdma-core ca-certificates tini curl jq \
+        libibverbs1 librdmacm1 ibverbs-providers ibverbs-utils rdma-core iproute2 ca-certificates tini curl jq \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
