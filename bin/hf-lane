@@ -303,15 +303,19 @@ cmd_build() {
 
 # ---------------------------------------------------------------- agents
 
+# Both CX7 rails are live 100GbE fabrics, but flare's serve path has no HCA selector:
+# it picks the alphabetically-first active device holding an IPv4 endpoint
+# (roceP2p1s0f1, fabric B) and dies 'RDMA device not found' unless that rail's uverbs
+# node is mapped too. Mapping both rails keeps the host untouched.
 agent_run_args() { # docker run flags shared by every node-side container
     cat <<EOF
 --detach --user 0:0
 --network host --pid host --ipc host
 --restart unless-stopped
 --ulimit memlock=-1 --cap-add IPC_LOCK
---cap-add NET_ADMIN
 --security-opt seccomp=unconfined
 --device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm
+--device /dev/infiniband/uverbs0
 --gpus all
 -v ${HF_HOME}:${HF_HOME}
 -v ${CORE_DIR}:${CORE_DIR}
@@ -401,15 +405,25 @@ controller_run() { # controller_run ARGS...  (controller image: no GPU, no RoCE)
 }
 
 mask_unused_fabric() {
-    # Serve-time only (see FABRIC_B_IF in conf/lane.env). Runs an ephemeral NET_ADMIN
-    # container per node so the host netns loses fabric B's IPv4 before flare picks a
-    # rail; NetworkManager restores it on reboot, so nothing persistent is written.
+    # `flare run` has no HCA selector and picks the alphabetically-first ACTIVE CX7
+    # device with an IPv4 endpoint: fabric B sorts first but its uverbs node is not
+    # mapped into the ranks, so serve dies 'RDMA device roceP2p1s0f1 not found'.
+    # Masking fabric B means stripping its IPv4 from the shared host netns, which
+    # breaks any workload already bound to it (sglang uses both rails). Therefore:
+    # opt-in only, and never while anything else is running on the cluster.
+    [[ ${MASK_FABRIC_B:-0} == 1 ]] || { say "up" "MASK_FABRIC_B=0: leaving host networking untouched"; return 0; }
     [[ -n ${FABRIC_B_IF:-} ]] || return 0
+    for node in "${NODES[@]}"; do
+        if on_node "$node" "docker ps --format '{{.Names}}'" 2>/dev/null | grep -vE '^(hf-agent|hyperflare-agent)' | grep -q . \
+           || on_node "$node" "timeout 1 bash -c '</dev/tcp/127.0.0.1/8000'" 2>/dev/null; then
+            die "$node still hosts a running workload (container or :8000); refusing to flush ${FABRIC_B_IF}. Stop it first."
+        fi
+    done
     say "up" "masking ${FABRIC_B_IF} (fabric B) so serve selects fabric A"
     for node in "${NODES[@]}"; do
         on_node "$node" "docker run --rm --network host --user 0:0 --cap-add NET_ADMIN \
             --entrypoint ip $SERVE_IMAGE addr flush dev $FABRIC_B_IF" >/dev/null 2>&1 \
-            || warn "$node: could not flush $FABRIC_B_IF"
+            || die "$node: could not flush $FABRIC_B_IF"
     done
 }
 
