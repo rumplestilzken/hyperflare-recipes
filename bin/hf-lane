@@ -454,6 +454,15 @@ cmd_down() {
 
 # ---------------------------------------------------------------- status / monitor
 
+nvrm_count() { # NVRM OOM lines on a node as ONE clean integer (0 on any failure)
+    # `grep -c` prints "0" AND exits 1 when there are no matches, so a trailing
+    # `|| echo 0` appended a second line ("0\n0") that broke `$(( ))`. Strip to a
+    # single base-10 int; tolerate an unreachable node or restricted dmesg.
+    local c; c=$(on_node "$1" "dmesg 2>/dev/null | grep -c NV_ERR_NO_MEMORY || true" 2>/dev/null)
+    c=${c//[!0-9]/}
+    printf '%d' "$(( 10#0${c:-0} ))"
+}
+
 cmd_status() {
     need_env
     controller_run orbit status --cluster sparks 2>/dev/null || warn "orbit status unavailable"
@@ -461,7 +470,7 @@ cmd_status() {
     for node in "${NODES[@]}"; do
         local avail nvrm health hit
         avail=$(on_node "$node" "awk '/MemAvailable/{printf \"%.1f\", \$2/1048576}' /proc/meminfo" 2>/dev/null || echo -)
-        nvrm=$(on_node "$node" "dmesg 2>/dev/null | grep -c NV_ERR_NO_MEMORY" 2>/dev/null || echo -)
+        nvrm=$(nvrm_count "$node")
         health=$(if [[ $node == "$(rank0)" ]]; then curl -fsS --max-time 2 "$(http_url)/health" >/dev/null 2>&1 && echo up || echo down; else echo peer; fi)
         hit=$(if [[ $node == "$(rank0)" ]]; then
                  curl -fsS --max-time 2 "$(http_url)/metrics?format=json" 2>/dev/null \
@@ -476,7 +485,7 @@ cmd_monitor() {
     need_env
     local nvrm_base=() prev_lines
     for node in "${NODES[@]}"; do
-        nvrm_base+=("$(on_node "$node" "dmesg 2>/dev/null | grep -c NV_ERR_NO_MEMORY" 2>/dev/null || echo 0)")
+        nvrm_base+=("$(nvrm_count "$node")")
     done
     say "monitor" "interval ${MONITOR_INTERVAL:-5}s, floor ${MEM_FLOOR_GIB}G, NVRM delta ${NVRM_DELTA_LIMIT}/min"
     while :; do
@@ -485,7 +494,7 @@ cmd_monitor() {
         for node in "${NODES[@]}"; do
             local avail nvrm delta rc
             avail=$(on_node "$node" "awk '/MemAvailable/{printf \"%.1f\", \$2/1048576}' /proc/meminfo" 2>/dev/null) || { warn "$node unreachable"; ((i++)); continue; }
-            nvrm=$(on_node "$node" "dmesg 2>/dev/null | grep -c NV_ERR_NO_MEMORY" 2>/dev/null || echo 0)
+            nvrm=$(nvrm_count "$node")
             delta=$(( nvrm - nvrm_base[i] )); nvrm_base[i]=$nvrm
             rc=ok
             awk -v a="$avail" -v f="${MEM_FLOOR_GIB:-6}" 'BEGIN{exit !(a<f)}' && { rc=ALERT; }
