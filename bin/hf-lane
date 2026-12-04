@@ -306,7 +306,9 @@ cmd_build() {
 # Both CX7 rails are live 100GbE fabrics, but flare's serve path has no HCA selector:
 # it picks the alphabetically-first active device holding an IPv4 endpoint
 # (roceP2p1s0f1, fabric B) and dies 'RDMA device not found' unless that rail's uverbs
-# node is mapped too. Mapping both rails keeps the host untouched.
+# node is mapped too. Host map: uverbs0/1 = rocep1s0f0/f1 (fabric A, 192.168.0.x),
+# uverbs2/3 = roceP2p1s0f0/f1 (fabric B, 192.168.1.x). Map them all so either rail
+# is usable and the host stays untouched.
 agent_run_args() { # docker run flags shared by every node-side container
     cat <<EOF
 --detach --user 0:0
@@ -316,6 +318,8 @@ agent_run_args() { # docker run flags shared by every node-side container
 --security-opt seccomp=unconfined
 --device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm
 --device /dev/infiniband/uverbs0
+--device /dev/infiniband/uverbs2
+--device /dev/infiniband/uverbs3
 --gpus all
 -v ${HF_HOME}:${HF_HOME}
 -v ${CORE_DIR}:${CORE_DIR}
