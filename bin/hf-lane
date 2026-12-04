@@ -104,6 +104,22 @@ core_ref() {
     if [[ -e $CORE ]]; then printf '%s' "$CORE"; else printf '%s:%s' "$(node_name "$(rank0)")" "$CORE"; fi
 }
 
+publisher_trust_flags() {
+    # A development core is self-signed; orbit run needs the verification profile
+    # AND first-use acceptance of the signing key, and it does not auto-find the
+    # profile here (controller has no config.toml). A re-pack mints a new key, so
+    # derive the fingerprint live from a --dry-run (it prints "Signing key:\n<fp>"
+    # before erroring on acceptance), then approve it. Prints nothing when the
+    # profile is absent or the core needs no first-use acceptance.
+    local pub=${PUBLISHER_PROFILE:-/home/flare/.config/flare/development-publisher.json}
+    local ns=${ACCEPT_PUBLISHER:-local-development}
+    local fp
+    fp=$(controller_run orbit run "$(core_ref)" --cluster "${CLUSTER:-sparks}" --name "${GROUP_NAME:-hf-lane}" \
+            --dry-run --publisher-keys "$pub" 2>&1 | awk '/^Signing key:/{getline;print $1;exit}')
+    [[ -n $fp ]] || return 0
+    printf '%s\n' --publisher-keys "$pub" --dangerously-approve-key "$fp" --dangerously-accept-publisher "$ns"
+}
+
 require_controller() {
     [[ ${CONTROLLER_HOST:-} == "$(hostname -s)" ]] \
         || die "run from the controller host ($CONTROLLER_HOST); this is $(hostname -s)"
@@ -383,13 +399,15 @@ cmd_up() {
 
     say "up" "group ${GROUP_NAME:-hf-lane} on cluster sparks"
     mapfile -t flags < <(rank_args)
+    say "up" "resolving publisher trust"
+    mapfile -t trust < <(publisher_trust_flags)
     if (( dry )); then
-        controller_run orbit run "$(core_ref)" --cluster sparks --name "${GROUP_NAME:-hf-lane}" --dry-run "${flags[@]}"
+        controller_run orbit run "$(core_ref)" --cluster sparks --name "${GROUP_NAME:-hf-lane}" --dry-run "${trust[@]}" "${flags[@]}"
         return
     fi
     : >"$RUN_DIR/up.log"
     controller_run orbit run "$(core_ref)" --cluster sparks --name "${GROUP_NAME:-hf-lane}" \
-        --detach "${flags[@]}" | tee -a "$RUN_DIR/up.log"
+        --detach "${trust[@]}" "${flags[@]}" | tee -a "$RUN_DIR/up.log"
 
     say "up" "waiting for /health on $(rank0)"
     for i in {1..600}; do
