@@ -113,9 +113,15 @@ publisher_trust_flags() {
     # profile is absent or the core needs no first-use acceptance.
     local pub=${PUBLISHER_PROFILE:-/home/flare/.config/flare/development-publisher.json}
     local ns=${ACCEPT_PUBLISHER:-local-development}
-    local fp
-    fp=$(controller_run orbit run "$(core_ref)" --cluster "${CLUSTER:-sparks}" --name "${GROUP_NAME:-hf-lane}" \
-            --dry-run --publisher-keys "$pub" 2>&1 | awk '/^Signing key:/{getline;print $1;exit}')
+    local fp i
+    # Freshly (re)started agents need a moment before they can serve the core's
+    # metadata to the dry-run; retry until the fingerprint resolves.
+    for i in {1..12}; do
+        fp=$(controller_run orbit run "$(core_ref)" --cluster "${CLUSTER:-sparks}" --name "${GROUP_NAME:-hf-lane}" \
+                --dry-run --publisher-keys "$pub" 2>&1 | awk '/^Signing key:/{getline;print $1;exit}')
+        [[ -n $fp ]] && break
+        sleep 5
+    done
     [[ -n $fp ]] || return 0
     printf '%s\n' --publisher-keys "$pub" --dangerously-approve-key "$fp" --dangerously-accept-publisher "$ns"
 }
