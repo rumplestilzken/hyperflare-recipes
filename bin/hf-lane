@@ -83,13 +83,25 @@ node_docker() { # node_docker NODE ARGS... -> docker on that node
 
 rank0() { printf '%s' "${NODES[0]}"; }
 
+node_name() { # map an SSH host to its paired orbit node name; agents self-name
+    # (e.g. spark-a669), so the orbit registry keys on that, not the SSH host.
+    # Reads the [[node]] whose address is HOST:AGENT_PORT; falls back to HOST.
+    local host=$1 orbit=$HOME/.config/flare/orbit.toml
+    [[ -f $orbit ]] || { printf '%s' "$host"; return; }
+    awk -v target="$host:$AGENT_PORT" -v host="$host" '
+        /^name *= *"/    { n=$3; gsub(/"/,"",n) }
+        /^address *= *"/ { a=$3; gsub(/"/,"",a); if (a==target) { print n; found=1; exit } }
+        END              { if (!found) print host }
+    ' "$orbit"
+}
+
 http_url() { printf 'http://%s:%s' "$(rank0)" "$HTTP_PORT"; }
 
 # The controller holds no weights and, by default, no core either. A bare path
 # would be read and staged from the controller, so name the core on rank zero
 # unless this host really has one.
 core_ref() {
-    if [[ -e $CORE ]]; then printf '%s' "$CORE"; else printf '%s:%s' "$(rank0)" "$CORE"; fi
+    if [[ -e $CORE ]]; then printf '%s' "$CORE"; else printf '%s:%s' "$(node_name "$(rank0)")" "$CORE"; fi
 }
 
 require_controller() {
@@ -332,7 +344,9 @@ cmd_pair() {
         {
             echo
             echo '[cluster.sparks]'
-            printf 'nodes = ["%s", "%s", "%s", "%s"]\n' "${NODES[0]}" "${NODES[1]}" "${NODES[2]}" "${NODES[3]}"
+            printf 'nodes = ["%s", "%s", "%s", "%s"]\n' \
+                "$(node_name "${NODES[0]}")" "$(node_name "${NODES[1]}")" \
+                "$(node_name "${NODES[2]}")" "$(node_name "${NODES[3]}")"
         } >>"$orbit"
         say "pair" "added cluster 'sparks' to $orbit"
     fi
