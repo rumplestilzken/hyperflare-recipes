@@ -101,7 +101,18 @@ http_url() { printf 'http://%s:%s' "$(rank0)" "$HTTP_PORT"; }
 # would be read and staged from the controller, so name the core on rank zero
 # unless this host really has one.
 core_ref() {
-    if [[ -e $CORE ]]; then printf '%s' "$CORE"; else printf '%s:%s' "$(node_name "$(rank0)")" "$CORE"; fi
+    if [[ -e $CORE ]]; then printf '%s' "$CORE"; else printf '%s:%s' "$(rank0_orbit_name)" "$CORE"; fi
+}
+
+rank0_orbit_name() {
+    # Rank 0 is the first node of the serving cluster, and the packed core lives on
+    # it. Read that orbit node name straight from [cluster.<CLUSTER>] in orbit.toml
+    # (robust to node addresses being IPs, which breaks the SSH-host->name reverse
+    # map). Fall back to node_name(rank0) if the cluster line is absent.
+    local orbit=$HOME/.config/flare/orbit.toml
+    local n
+    n=$(awk -F'"' -v c="[cluster.${CLUSTER:-sparks}]" '$0==c{f=1;next} f&&/nodes/{print $2;exit}' "$orbit" 2>/dev/null)
+    [[ -n $n ]] && printf '%s' "$n" || node_name "$(rank0)"
 }
 
 publisher_trust_flags() {
