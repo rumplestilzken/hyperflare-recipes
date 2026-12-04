@@ -117,8 +117,11 @@ publisher_trust_flags() {
     # Freshly (re)started agents need a moment before they can serve the core's
     # metadata to the dry-run; retry until the fingerprint resolves.
     for i in {1..12}; do
+        # `|| true`: the dry-run exits non-zero by design (unattended first-use
+        # error); under `set -e` + pipefail an unguarded assignment would kill
+        # this subshell before it prints the flags.
         fp=$(controller_run orbit run "$(core_ref)" --cluster "${CLUSTER:-sparks}" --name "${GROUP_NAME:-hf-lane}" \
-                --dry-run --publisher-keys "$pub" 2>&1 | awk '/^Signing key:/{getline;print $1;exit}')
+                --dry-run --publisher-keys "$pub" 2>&1 | awk '/^Signing key:/{getline;print $1;exit}') || true
         [[ -n $fp ]] && break
         sleep 5
     done
