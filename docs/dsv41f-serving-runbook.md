@@ -166,36 +166,50 @@ Expected: `Signing key accepted for local-development.` then a placement table
 
 ---
 
-## Open bug (fix next session)
+## Serve-side fixes (2026-12-04 evening) — local IPs + RoCE fabric selection
 
-`hf-lane up` still fails `core signer is not a configured publisher`: inside
-`cmd_up`, `publisher_trust_flags()` returns an **empty** fingerprint (so no trust
-flags reach `orbit run`), even though the identical derive dry-run run by hand
-returns `d9491050...`. A 12×5 s retry loop (commit `16939a0`) did NOT fix it, so it
-is not purely agent-readiness. Hypotheses to check:
-  - `mapfile -t trust < <(publisher_trust_flags)` subshell: does `controller_run`'s
-    `docker run` inherit the `sg docker` group inside the process-substitution subshell?
-    (Try capturing to a tmp file instead of a process substitution, or add `set -x`.)
-  - Does `publisher_trust_flags` emit anything on stdout besides the flags (e.g. a
-    `say`)? It should not — only the 6 flag tokens.
-  - Instrument: `sg docker -c './bin/hf-lane up'` with the function echoing the
-    derived `fp` to stderr.
-The **direct command in section 3 works**, so serving is unblocked meanwhile.
+All committed; `hf-lane up` now drives the whole serve. Four fixes were needed
+after the core was built:
 
-## Current state (2026-12-04 ~02:45 UTC) — RESULT: core verified serving, lane stopped
+1. **Dev-core trust derive under `set -e`/pipefail** (`d8060e5`). `publisher_trust_flags()`
+   captured the fingerprint with `fp=$(orbit run --dry-run ... | awk ...)`; the dry-run
+   exits non-zero by design, so pipefail+`set -e` killed the subshell and no trust flags
+   reached `orbit run` → "core signer is not a configured publisher". Guard with `|| true`.
+2. **No tailscale — mgmt-LAN addresses** (orbit.toml, by hand). Node addresses were
+   `sparkN:29900` which resolve to tailscale (100.x) → rendezvous was `100.75.54.121`.
+   Changed to `10.0.0.13X:29900` (mgmt LAN). orch reaches 10.0.0.0/24 directly
+   (`ip route get 10.0.0.133` → `dev enp1s0`), so control+rendezvous are local; bulk
+   core transfer still rides CX7 fabric A. Rendezvous now prints `10.0.0.133:29800`.
+   (Make cmd_pair write IP addresses to persist this; today orbit.toml was hand-edited.)
+3. **core_ref by cluster node, not SSH-host map** (`e5d0716`). With IP addresses,
+   `node_name()` could no longer map `spark1`→`spark-a669` (it matched `address="spark1:29900"`)
+   and emitted `spark1:/path` → "cannot access core … NODE an orbit node". `rank0_orbit_name()`
+   reads the first node of `[cluster.<CLUSTER>]` (that IS rank 0, where the core lives).
+4. **SERVE RoCE device = fabric A** (host change, NOT persistent). `flare run` has **no**
+   HCA flag or env ("No environment-variable behavior switches"); it auto-selects the
+   alphabetically-first ACTIVE CX7 device that supplies an IPv4 endpoint. Both fabrics are
+   active, and `roceP2p1s0f1` (fabric B, 192.168.1.x, uppercase `P` sorts first) is the
+   UNUSABLE one whose uverbs node isn't mapped → `RoCE transport setup failed: RDMA device
+   roceP2p1s0f1 not found`. `B12X_ROCE_HCA` only pins **prep**, not serve. **Fix: strip
+   fabric B's IPv4 on every node so only fabric A (rocep1s0f1) is a serving endpoint:**
 
-- **The pack works.** Group launched via the direct command, ranks loaded over CX7,
-  startup warmup finished in **~11 min** (135 startup graphs replay before the HTTP
-  API answers — a long silent wait is NORMAL, not a hang), then verified end to end:
-  `GET /v1/models` returned the model and a chat completion returned exactly
-  `pack complete`. Note `/v1/models` publishes id
-  `rumplestilzken/DeepSeek-V4.1-Flash-1017` while completions echo
-  `DeepSeek-V4.1-Flash`.
-- Then stopped on request: group instance stopped + all rank pids killed (see
-  "Stopping" below). The old sparkrun sglang job (`26e952008d7ecd0b_a698819f38ae`)
-  auto-returned and is healthy on spark1:8000 — do not confuse it with this lane.
-- Next session: `sg docker -c './bin/hf-lane up'` (fix the open bug first, or use the
-  direct command), **wait ~11 min for the API**, then verify with section 4.
+       for n in spark1 spark2 spark3 spark4; do ssh $n "SUDO_ASKPASS=/dev/shm/.hbap \
+         sudo -A ip addr flush dev enP2p1s0f1np1"; done   # reversible: re-add 192.168.1.13X/24
+
+   Verify: `flare doctor` should read `1 of 2 active CX7 devices … rocep1s0f1 (enp1s0f1np1,
+   192.168.0.13X)`. This does NOT survive reboot — reapply after any spark reboot, or make
+   it persistent (netplan/udev) / fold into cmd_up. sudo on the sparks: `sudo -A` with a
+   tmpfs askpass works; plain `-S` and mixing `-A`/`-S` are rejected.
+
+## Current state (2026-12-04 ~20:05 UTC) — relaunch in progress with all fixes
+
+- Core verified serving earlier tonight (`/v1/models` + exact `pack complete` completion).
+- After applying fixes 1–4, relaunched `hf-lane up`: group `hf-lane-20261204T200255Z-547b`,
+  **rendezvous 10.0.0.133:29800 (local, no tailscale)**, all ranks running, cold full-core
+  distribution over CX7 (~20 min — each peer streams the full 471.7 GiB into page cache,
+  not disk; MemFree drops but MemAvailable stays flat until the shard goes resident). The
+  RoCE connect that previously failed should now pick fabric A. Verify with section 4 after
+  the ~11 min warmup once distribution+load finish.
 
 ## Stopping (do this correctly)
 
@@ -221,4 +235,6 @@ stage `/dev/shm/.hbpw` + `/dev/shm/.hbap`, mode 600/700, remove afterwards.)
 104f16e graph_budget env (bootstrap, wrong site) · 57ec2bc graph_budget env (recipe.py,
 authoritative) · d9a98b2 GRAPH_BUDGET=18 · 40b89e0 CHUNK=2048 (clears compile) ·
 11cdcf6 node_name map (cluster + core_ref) · d357fce dev-core trust flags in up ·
-16939a0 trust-derive retry.
+16939a0 trust-derive retry · d8060e5 trust-derive `|| true` (set -e fix) ·
+e5d0716 core_ref via cluster node · 8c255ea hf-lane monitor nvrm_count fix.
+Host change (not a commit): strip fabric-B IPv4 on all 4 sparks so serve RoCE picks fabric A.
