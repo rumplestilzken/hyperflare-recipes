@@ -182,15 +182,36 @@ is not purely agent-readiness. Hypotheses to check:
     derived `fp` to stderr.
 The **direct command in section 3 works**, so serving is unblocked meanwhile.
 
-## Current state (2026-12-04 ~02:10 UTC)
+## Current state (2026-12-04 ~02:45 UTC) — RESULT: core verified serving, lane stopped
 
-- Core built, `PREP_EXIT=0`.
-- Profile distributed to orch + all 4 sparks (md5 identical).
-- Serving group `hf-lane-20261204T020830Z-c4c6` launched via the direct command
-  (4 ranks placed; accepted key; detached). Ranks were loading the core over CX7;
-  **`/health` on spark1:8000 was not yet reconfirmed when the session was
-  interrupted.** Next: `curl http://spark1:8000/health` and `/v1/models`; if down,
-  check `... orbit ls` and agent logs (`sg docker -c './bin/hf-lane logs spark1'`).
+- **The pack works.** Group launched via the direct command, ranks loaded over CX7,
+  startup warmup finished in **~11 min** (135 startup graphs replay before the HTTP
+  API answers — a long silent wait is NORMAL, not a hang), then verified end to end:
+  `GET /v1/models` returned the model and a chat completion returned exactly
+  `pack complete`. Note `/v1/models` publishes id
+  `rumplestilzken/DeepSeek-V4.1-Flash-1017` while completions echo
+  `DeepSeek-V4.1-Flash`.
+- Then stopped on request: group instance stopped + all rank pids killed (see
+  "Stopping" below). The old sparkrun sglang job (`26e952008d7ecd0b_a698819f38ae`)
+  auto-returned and is healthy on spark1:8000 — do not confuse it with this lane.
+- Next session: `sg docker -c './bin/hf-lane up'` (fix the open bug first, or use the
+  direct command), **wait ~11 min for the API**, then verify with section 4.
+
+## Stopping (do this correctly)
+
+`hf-lane down` alone is NOT sufficient on a launched group:
+  - `orbit stop` is called with `GROUP_NAME` (`hf-lane`) but a launched group is the
+    timestamped instance (`hf-lane-<ts>-<hash>`), so stop misses it;
+  - agents run `--pid host`, so removing the agent container orphans the rank pids
+    (they keep the GPU memory).
+Procedure that works: `orbit stop <full instance name from orbit ls>`, then kill
+leftover ranks on every node as root (`--user 0:0` procs need sudo):
+
+    for n in spark1 spark2 spark3 spark4; do ssh $n "SUDO_ASKPASS=/dev/shm/.hbap \
+      sudo -A pkill -TERM -f 'flare .*--rank'"; done   # then -KILL if anything survives
+
+(The sudo password comes from Vaultwarden item `7f91bf11-0f38-49e5-bd49-8b84dbd11f95`;
+stage `/dev/shm/.hbpw` + `/dev/shm/.hbap`, mode 600/700, remove afterwards.)
 
 ## Blocker chain (commits, oldest→newest)
 
