@@ -29,12 +29,13 @@ not yet reconfirmed after an interrupt.** See "Current state" at the bottom.
   Orbit control addresses are `sparkN:29900` (tailscale/mgmt — **orch cannot reach
   CX7**, so control must stay on hostnames). Agents self-name `spark-aXXX`; the
   lane maps SSH host → orbit name via `node_name()` reading `~/.config/flare/orbit.toml`.
-- CX7: fabric A = `enp1s0f1np1`/`rocep1s0f1`/`uverbs1`/192.168.0.x is the **only
-  usable** fabric; fabric B 192.168.1.x is active but unusable. Agents + prep are
-  pinned to fabric A (`B12X_ROCE_HCA=rocep1s0f1`, only `--device uverbs1` mapped),
-  so core distribution (which follows the RDMA rail devices) rides 192.168.0.x.
-  Verified: peers' `enp1s0f1np1` RX ~500 GiB during load. (The serving rendezvous
-  29800 is small coordination on rank0's tailscale IP — the bulk is CX7.)
+- CX7: **both** rails are live 100GbE — fabric A `enp1s0f1np1`/`rocep1s0f1`/`uverbs1`
+  /192.168.0.x and fabric B `enP2p1s0f1np1`/`roceP2p1s0f1`/`uverbs3`/192.168.1.x. Prep is
+  pinned to fabric A; serve has no selector and takes the alphabetically-first usable
+  device (fabric B), so the rank containers map all four uverbs nodes (see fix 4).
+  Bulk core distribution follows the RDMA rail devices (verified: peers' fabric-A
+  `enp1s0f1np1` RX ~500 GiB during load). Rendezvous 29800 is coordination on the mgmt
+  LAN (`10.0.0.133`), not tailscale.
 - Kernel/driver are apt-held on all 4 (6.17.0-1026-nvidia + 595.71.05); auto-update
   timers masked. **Do not undo.**
 
@@ -185,31 +186,33 @@ after the core was built:
    `node_name()` could no longer map `spark1`→`spark-a669` (it matched `address="spark1:29900"`)
    and emitted `spark1:/path` → "cannot access core … NODE an orbit node". `rank0_orbit_name()`
    reads the first node of `[cluster.<CLUSTER>]` (that IS rank 0, where the core lives).
-4. **SERVE RoCE device = fabric A** (host change, NOT persistent). `flare run` has **no**
-   HCA flag or env ("No environment-variable behavior switches"); it auto-selects the
-   alphabetically-first ACTIVE CX7 device that supplies an IPv4 endpoint. Both fabrics are
-   active, and `roceP2p1s0f1` (fabric B, 192.168.1.x, uppercase `P` sorts first) is the
-   UNUSABLE one whose uverbs node isn't mapped → `RoCE transport setup failed: RDMA device
-   roceP2p1s0f1 not found`. `B12X_ROCE_HCA` only pins **prep**, not serve. **Fix: strip
-   fabric B's IPv4 on every node so only fabric A (rocep1s0f1) is a serving endpoint:**
+4. **SERVE RoCE device: map all four uverbs nodes — never touch host networking**
+   (12-04 later, `9fb62b6`). `flare run` has **no** HCA flag or env; it auto-selects the
+   alphabetically-first ACTIVE CX7 device that supplies an IPv4 endpoint, which is
+   `roceP2p1s0f1` (fabric B, uppercase `P` sorts first). Host map:
+   `uverbs0/1` = `rocep1s0f0/f1` (fabric A, 192.168.0.x), `uverbs2/3` =
+   `roceP2p1s0f0/f1` (fabric B, 192.168.1.x). Only `uverbs1` was mapped, so
+   `ibv_get_device_list` could never contain fabric B → every rank died
+   `RoCE transport setup failed: RDMA device roceP2p1s0f1 not found`.
+   `B12X_ROCE_HCA` pins **prep** only. **Fix: map uverbs0+1+2+3 in `agent_run_args`** —
+   both rails are live 100GbE and either one serves. Verified in-container:
+   `ibv_devinfo roceP2p1s0f1` → `PORT_ACTIVE (4)`; `flare doctor` → `2 of 2 active`.
 
-       for n in spark1 spark2 spark3 spark4; do ssh $n "SUDO_ASKPASS=/dev/shm/.hbap \
-         sudo -A ip addr flush dev enP2p1s0f1np1"; done   # reversible: re-add 192.168.1.13X/24
+   **Do NOT "fix" this by stripping fabric B's IPv4.** That edits the host netns and
+   kills anything bound to both rails — sglang logs
+   `ROCE_TP8_READY {"hcas": ["rocep1s0f1", "roceP2p1s0f1"]}`, and a flush took down a
+   running serve (12-04, mid-chat). The lane's `mask_unused_fabric` now defaults off
+   (`MASK_FABRIC_B=0`) and refuses to run while any container or `:8000` listener exists.
 
-   Verify: `flare doctor` should read `1 of 2 active CX7 devices … rocep1s0f1 (enp1s0f1np1,
-   192.168.0.13X)`. This does NOT survive reboot — reapply after any spark reboot, or make
-   it persistent (netplan/udev) / fold into cmd_up. sudo on the sparks: `sudo -A` with a
-   tmpfs askpass works; plain `-S` and mixing `-A`/`-S` are rejected.
+## Current state (2026-12-04 ~23:30) — all code opaque blockers closed; serve awaits free GPUs
 
-## Current state (2026-12-04 ~20:05 UTC) — relaunch in progress with all fixes
-
-- Core verified serving earlier tonight (`/v1/models` + exact `pack complete` completion).
-- After applying fixes 1–4, relaunched `hf-lane up`: group `hf-lane-20261204T200255Z-547b`,
-  **rendezvous 10.0.0.133:29800 (local, no tailscale)**, all ranks running, cold full-core
-  distribution over CX7 (~20 min — each peer streams the full 471.7 GiB into page cache,
-  not disk; MemFree drops but MemAvailable stays flat until the shard goes resident). The
-  RoCE connect that previously failed should now pick fabric A. Verify with section 4 after
-  the ~11 min warmup once distribution+load finish.
+- Timeshift checkpoint on all 4 (tag `D`, "pre-hyperflare-serve checkpoint 2026-12-04").
+- sglang owns the GPUs on the cluster (user's serve, launched with
+  `sparkrun run @rumplestilzken/rumplestilzken--DeepSeek-V4.1-Flash-1017-abliterated --trust`).
+  It binds **both** CX7 rails; never flush a fabric while it runs.
+- With `9fb62b6` (all uverbs mapped) the lane's dry run passes agents, fabric, trust and
+  stops only at placement: `gpu 0 has 25.5 GiB free and needs 71.7 GiB` — correct while
+  sglang holds the nodes. Full serve = stop sglang (user's call), then `hf-lane up`.
 
 ## Stopping (do this correctly)
 
@@ -236,5 +239,7 @@ stage `/dev/shm/.hbpw` + `/dev/shm/.hbap`, mode 600/700, remove afterwards.)
 authoritative) · d9a98b2 GRAPH_BUDGET=18 · 40b89e0 CHUNK=2048 (clears compile) ·
 11cdcf6 node_name map (cluster + core_ref) · d357fce dev-core trust flags in up ·
 16939a0 trust-derive retry · d8060e5 trust-derive `|| true` (set -e fix) ·
-e5d0716 core_ref via cluster node · 8c255ea hf-lane monitor nvrm_count fix.
-Host change (not a commit): strip fabric-B IPv4 on all 4 sparks so serve RoCE picks fabric A.
+e5d0716 core_ref via cluster node · 8c255ea hf-lane monitor nvrm_count fix ·
+fd02d54 mask step + serve image (ibverbs-providers, iproute2) · 1624f6a mask opt-in
+(MASK_FABRIC_B=0) + guard · 9fb62b6 map all four uverbs (fabric B works; the real fix).
+No host networking changes are required or permitted.
