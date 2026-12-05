@@ -325,3 +325,44 @@ Operational changes that came with it:
 - the one-device sysfs view now lives at `~/.cache/flare/infiniband`
   (`SYSFS_MASK_DIR`), not `/tmp`, and `up` refreshes it on every node before the
   agent check: it is a live bind mount, so a reused container picks it up too.
+
+## Warm verify: hash the rank's extents, not the whole container (12-05)
+
+The rank core is ONE content-addressed payload (471.7 GiB `model.safetensors`);
+the receiver refuses to slice it, and the old warm path hashed all of it every
+launch (~626 MB/s, ~10 min of a ~12.9 min start). `hyperflare-lane:ranges` is the
+same engine built from `~/flare-build/src` with the verified marker (v3)
+recording a `payload_sha256` over the rank's signed payload slices:
+
+- `VerifiedCore::rank_read_ranges()` (helios protection) resolves the rank's
+  `PayloadUse` slices to merged byte extents per file;
+- `verified_marker_matches` re-hashes only those extents
+  (`sha256_ranges`), so a warm launch reads ~189.5 GiB per peer instead of
+  471.7 GiB — measured `read_bytes` stops there;
+- the stale/absent-marker path still runs the full `verify_stored_data_with_progress`
+  once and then writes the v3 marker; the rcv path writes it after
+  `staging.commit()` (publication seals files, changing their status time);
+- `orbit/agent.rs` records a conservative whole-primary marker for the initial
+  entry; the first rank launch re-derives the extents and rewrites it.
+
+Measured on 12-05 (4×Spark, TP4, single rail):
+
+| build | health gate | first chat completion |
+|---|---|---|
+| full-container hash | 757 s | — |
+| ranges, cold marker (full verify once) | 267 s | — |
+| ranges, warm marker | **205–212 s** | **331–341 s** |
+
+`SERVE_IMAGE=hyperflare-lane:ranges` is built locally on each Spark from the
+`hyperflare-lane:local` base plus the new `flare` binary (~32 MB layer), not via
+`hf-lane build` (that clones and compiles from scratch).
+
+## Unified-memory reserve (12-05)
+
+`[memory] reserve = "16 GiB"` in `~/.config/flare/config.toml` did not change
+observed headroom (spark1 sat at 6.9 GiB available — the same ~5% band where it
+wedged twice). The engine's own per-GPU flag does work: `MEMORY_LIMIT=-16g` in
+`conf/lane.env` is passed to every rank as `--memory-limit=-16GiB`. After load
+all four Sparks report **15.2–16.0 GiB MemAvailable** instead of 6.9–7.9 GiB,
+with the same start times. `KV_PAGES=100000` still caps the pool (~12.8M tokens);
+it is the next lever if more headroom is ever needed.
