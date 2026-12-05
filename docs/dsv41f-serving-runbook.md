@@ -294,3 +294,26 @@ Operational notes learned the hard way:
 - `hf-lane up` waits for `/health` with a short internal timeout and can report
   `rank zero did not become healthy` seconds before the port opens; the group
   keeps starting regardless — poll `/health` yourself.
+
+## Node core cache (local verify instead of stream)
+
+`AGENT_CACHE` must be the CONTAINER path `/home/flare/.cache/flare` — that is
+where the host's `~/.cache/flare` is mounted. It was set to the host path,
+which does not exist in the agent (HOME=/home/flare), so every received rank
+core landed in the container's writable layer, died with the container, and
+every `up` re-streamed 472 GiB per peer. With the mount path the core persists
+under `~/.cache/flare/models`; the next launch reports the node as `(cached)`
+and runs `Verify cached rank core` instead of `Receive rank core over CX7`.
+
+Operational changes that came with it:
+
+- `up` now waits up to `HEALTH_WAIT_SECONDS` (default 2400), prints progress
+  every 30 s, and fails fast only when the group itself reports
+  `exited with status`;
+- `up` drops held page cache via `sparkrun setup clear-cache` when rank zero
+  has under 85 GiB free (a stopped run leaves ~110 GiB unreclaimable until
+  dropped);
+- `down` resolves the live timestamped instance from `orbit ls`, stops it, and
+  sweeps `--pid host` rank processes from inside the agent before removing it;
+- `orbit run` progress goes to stderr; `up` captures both streams so the
+  instance name in `up.log` always survives.
