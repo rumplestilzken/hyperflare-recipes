@@ -243,3 +243,54 @@ e5d0716 core_ref via cluster node · 8c255ea hf-lane monitor nvrm_count fix ·
 fd02d54 mask step + serve image (ibverbs-providers, iproute2) · 1624f6a mask opt-in
 (MASK_FABRIC_B=0) + guard · 9fb62b6 map all four uverbs (fabric B works; the real fix).
 No host networking changes are required or permitted.
+
+## Result 2026-12-05 03:15 — TP4 serving on ONE rail
+
+The four-uverbs mapping (9fb62b6) was wrong for serving. What actually happened,
+in order, and what fixed it:
+
+1. With uverbs0-3 mapped, `Connect RoCE transport` logged **2 rails per peer**
+   and the first startup tuning-graph collective poisoned:
+   `RoCE collective on rank 0 timed out waiting for rank 1, HCA 0, at sequence 1`.
+   Same failure on fabric A alone at first, because —
+2. Reverting to uverbs1 alone (214bbef) was never actually tested: `hf-lane up`
+   reused three-hour-old agent containers, which keep the `--device` set they
+   were created with. Fixed by labelling agents with an args version and
+   recreating on mismatch (`cdb50ac`). Until then every "single-rail" run was
+   still planning two rails.
+3. With the mask really applied, all ranks died at
+   `RoCE transport setup failed: RDMA device roceP2p1s0f1 not found`: fabric
+   discovery reads `/sys/class/infiniband`, which `--network host` exposes in
+   full even when only uverbs1 is mapped, so the planner named fabric B while
+   ibv could not open it.
+4. Fix (`a351360`): each node prepares `/tmp/hf-infiniband` holding only the
+   fabric-A symlink, mounted over `/sys/class/infiniband` in the agent
+   (`HIDE_FABRIC_B_DEV=1`). Discovery, ibv, and the ranks see exactly one
+   device; the host keeps 192.168.1.x and nothing on it changes.
+
+Verified run `hf-lane-20261205T025321Z-ceab`:
+
+- `1 rails per peer: rank 1 rocep1s0f1; rank 2 rocep1s0f1; rank 3 rocep1s0f1`
+  on all four, and `Start server` on rank zero the same second the peers
+  printed `Serving rank N of 4`;
+- `/v1/models` → id `DeepSeek-V4.1-Flash`, root
+  `rumplestilzken/DeepSeek-V4.1-Flash-1017-abliterated`, 1,048,576 ctx;
+- first request 0.43 s, exact `pack complete` completion; second request
+  HTTP 200 (64/64 reasoning tokens, finish `length`).
+
+Cost of one rail: the core distribution is slower (rank zero ~1250 s vs 746 s
+with two rails) because one 100GbE flow per peer replaces round-robining over
+both. Multi-rail serving is unqualified by the engine (upstream qualifies only
+GLM-5.3 TP4 on four Sparks); re-enable with `ROCE_UVERBS_EXTRA` only as an
+experiment, and keep `HIDE_FABRIC_B_DEV=0` in that case.
+
+Operational notes learned the hard way:
+
+- Remote `sudo` must be invoked with the password on stdin or via the
+  Vaultwarden askpass; a Hermes sudo shim intercepts `sudo -A` and it silently
+  does nothing. `drop_caches` is what releases the ~110 GiB a crashed run
+  leaves behind (page cache the kernel stops counting as reclaimable);
+- `sparkrun setup clear-cache` does exactly that and is the supported path;
+- `hf-lane up` waits for `/health` with a short internal timeout and can report
+  `rank zero did not become healthy` seconds before the port opens; the group
+  keeps starting regardless — poll `/health` yourself.
