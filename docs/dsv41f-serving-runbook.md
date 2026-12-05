@@ -316,4 +316,12 @@ Operational changes that came with it:
 - `down` resolves the live timestamped instance from `orbit ls`, stops it, and
   sweeps `--pid host` rank processes from inside the agent before removing it;
 - `orbit run` progress goes to stderr; `up` captures both streams so the
-  instance name in `up.log` always survives.
+  instance name in `up.log` always survives;
+- agents start with `--restart no`: a host reboot leaves `hf-agent` down and only
+  `hf-lane up` brings it back. Autostart had docker start a container at boot
+  whose `/tmp/hf-infiniband` bind source was recreated empty — rank 0 then died
+  at `no active RDMA device has a RoCEv2 IPv4 GID`, while `up` reused the
+  container (label matched) and never re-made the symlink;
+- the one-device sysfs view now lives at `~/.cache/flare/infiniband`
+  (`SYSFS_MASK_DIR`), not `/tmp`, and `up` refreshes it on every node before the
+  agent check: it is a live bind mount, so a reused container picks it up too.
