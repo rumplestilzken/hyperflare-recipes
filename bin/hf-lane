@@ -313,6 +313,10 @@ cmd_build() {
 # Host map: uverbs0/1 = rocep1s0f0/f1 (fabric A, 192.168.0.x), uverbs2/3 =
 # roceP2p1s0f0/f1 (fabric B, 192.168.1.x). A second rail is opt-in and untested:
 # set ROCE_UVERBS_EXTRA="uverbs0 uverbs2 uverbs3" to reproduce the dual-rail plan.
+agent_args_version() { # changes whenever the container's device/image surface changes
+    echo "v1:${ROCE_UVERBS:-uverbs1}:${ROCE_UVERBS_EXTRA:-}:${SERVE_IMAGE}"
+}
+
 agent_run_args() { # docker run flags shared by every node-side container
     local extra=""
     local dev
@@ -321,6 +325,7 @@ agent_run_args() { # docker run flags shared by every node-side container
 --device /dev/infiniband/$dev"
     done
     cat <<EOF
+--label hf-lane.args=$(agent_args_version)
 --detach --user 0:0
 --network host --pid host --ipc host
 --restart unless-stopped
@@ -446,8 +451,19 @@ cmd_up() {
     [[ ${1:-} == --dry-run ]] && dry=1
 
     say "up" "agents"
+    local want
+    want=$(agent_args_version)
     for node in "${NODES[@]}"; do
-        container_up "$node" "$AGENT_NAME" || cmd_agent_serve "$node"
+        # A stale container silently keeps the flags it was created with, and the
+        # rail set is chosen inside it: recreate whenever the args version differs.
+        local have
+        have=$(on_node "$node" "docker inspect -f '{{index .Config.Labels \"hf-lane.args\"}}' $AGENT_NAME" 2>/dev/null || true)
+        if on_node "$node" "docker inspect -f '{{.State.Running}}' $AGENT_NAME" 2>/dev/null | grep -q true && [ "$have" = "$want" ]; then
+            :
+        else
+            say "up" "$node: agent flags ${have:-none} -> $want, recreating"
+            cmd_agent_serve "$node"
+        fi
     done
     for node in "${NODES[@]}"; do
         for _ in {1..20}; do
