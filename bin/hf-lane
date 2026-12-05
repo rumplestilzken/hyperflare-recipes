@@ -487,20 +487,27 @@ cmd_up() {
     [[ ${1:-} == --dry-run ]] && dry=1
 
     say "up" "agents"
-    # A crashed run leaves ~110 GiB of page cache that the kernel stops counting
-    # as reclaimable; placement then refuses at ~11 GiB free. Drop caches before
-    # the agents come up (sparkrun's sudoers helper does exactly that).
-    local avail0
-    avail0=$(on_node "$(rank0)" "awk '/MemAvailable/{printf \"%d\", \$2/1048576}' /proc/meminfo" 2>/dev/null || echo 0)
-    if (( ${avail0:-0} < 85 )); then
-        say "up" "only ${avail0} GiB free on $(rank0); dropping page cache"
+    # A crashed run strands ~110 GiB of page cache on EVERY node, and the kernel
+    # stops counting it as reclaimable; placement then refuses at ~11 GiB free
+    # ("gpu 0 has 10.8 GiB free and needs 71.7 GiB"). Check all nodes and drop the
+    # page cache before any agent comes up; sparkrun clears every host in parallel.
+    local avail low=()
+    for node in "${NODES[@]}"; do
+        avail=$(on_node "$node" "awk '/MemAvailable/{printf \"%d\", \$2/1048576}' /proc/meminfo" 2>/dev/null || echo 0)
+        say "up" "$node: ${avail} GiB available"
+        (( ${avail:-0} < 85 )) && low+=("$node")
+    done
+    if (( ${#low[@]} )); then
+        say "up" "dropping page cache: ${low[*]}"
         if command -v sparkrun >/dev/null 2>&1; then
-            sparkrun setup clear-cache >/dev/null 2>&1 || warn "sparkrun clear-cache failed; drop caches manually"
+            timeout 180 sparkrun setup clear-cache >/dev/null 2>&1 || warn "sparkrun clear-cache failed; drop caches manually"
         else
             warn "sparkrun not found; drop caches manually if placement refuses"
         fi
-        avail0=$(on_node "$(rank0)" "awk '/MemAvailable/{printf \"%d\", \$2/1048576}' /proc/meminfo" 2>/dev/null || echo 0)
-        say "up" "free after clear: ${avail0} GiB"
+        for node in "${NODES[@]}"; do
+            avail=$(on_node "$node" "awk '/MemAvailable/{printf \"%d\", \$2/1048576}' /proc/meminfo" 2>/dev/null || echo 0)
+            say "up" "$node: ${avail} GiB available"
+        done
     fi
     local want
     want=$(agent_args_version)

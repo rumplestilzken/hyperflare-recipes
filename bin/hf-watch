@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Per-node sampler for the Hyperflare lane. Runs ON a Spark so it keeps
+# sampling even when the controller is away. Every WATCH_INTERVAL seconds
+# (default 5) it appends one line to ~/flare-runtime/watch/<host>.log:
+#
+#   - every flare rank process: pid, state, VmRSS, VmHWM (high-water mark)
+#   - memory: MemTotal/MemAvailable/MemFree/Cached/SUnreclaim
+#   - load average
+#
+# Start: ssh <node> 'pkill -f hf-watch; setsid nohup ~/.local/bin/hf-watch >/dev/null 2>&1 &'
+# After a wedge the last line is the state right before the box stopped.
+set -u
+interval=${WATCH_INTERVAL:-5}
+root=${WATCH_ROOT:-$HOME/flare-runtime}
+out=$root/watch
+mkdir -p "$out"
+log=$out/$(hostname -s).log
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) watch start interval=${interval}s log=$log" >>"$log"
+while :; do
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    mem=$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^MemFree/{f=$2} /^Cached/{c=$2} /^SUnreclaim/{u=$2} END{printf "total=%.0fM avail=%.0fM free=%.0fM cached=%.0fM sunreclaim=%.0fM", t/1024, a/1024, f/1024, c/1024, u/1024}' /proc/meminfo)
+    procs=""
+    for p in $(pgrep -f 'flare .*--rank' 2>/dev/null); do
+        st=$(awk '/^State/{print $2}' /proc/$p/status 2>/dev/null)
+        rss=$(awk '/^VmRSS/{print $2}' /proc/$p/status 2>/dev/null)
+        hwm=$(awk '/^VmHWM/{print $2}' /proc/$p/status 2>/dev/null)
+        procs="$procs rank(pid=$p,st=${st:-?},rss=${rss:-0}k,hwm=${hwm:-0}k)"
+    done
+    [ -n "$procs" ] || procs=" rank(none)"
+    load=$(awk '{print $1","$2","$3}' /proc/loadavg)
+    echo "$ts$procs $mem load=$load" >>"$log"
+    sleep "$interval"
+done
