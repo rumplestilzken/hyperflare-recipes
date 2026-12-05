@@ -303,23 +303,30 @@ cmd_build() {
 
 # ---------------------------------------------------------------- agents
 
-# Both CX7 rails are live 100GbE fabrics, but flare's serve path has no HCA selector:
-# it picks the alphabetically-first active device holding an IPv4 endpoint
-# (roceP2p1s0f1, fabric B) and dies 'RDMA device not found' unless that rail's uverbs
-# node is mapped too. Host map: uverbs0/1 = rocep1s0f0/f1 (fabric A, 192.168.0.x),
-# uverbs2/3 = roceP2p1s0f0/f1 (fabric B, 192.168.1.x). Map them all so either rail
-# is usable and the host stays untouched.
+# ONE rail only — this is load-bearing, not cosmetic. Exposing a second HCA makes
+# flare plan two rails per peer, and its multi-rail collective has never completed
+# on this driver: every run since the four-uverbs mapping (9fb62b6, 12-04 evening)
+# died at "RoCE collective on rank 0 timed out waiting for rank 1, HCA 0, at
+# sequence 1" during the first startup tuning graph. The only fully verified
+# serving run (12-04, API answer + "pack complete") had uverbs1 alone mapped —
+# fabric A, rocep1s0f1, one rail, and `flare doctor` said "1 of 2", which is FINE.
+# Host map: uverbs0/1 = rocep1s0f0/f1 (fabric A, 192.168.0.x), uverbs2/3 =
+# roceP2p1s0f0/f1 (fabric B, 192.168.1.x). A second rail is opt-in and untested:
+# set ROCE_UVERBS_EXTRA="uverbs0 uverbs2 uverbs3" to reproduce the dual-rail plan.
 agent_run_args() { # docker run flags shared by every node-side container
+    local extra=""
+    local dev
+    for dev in ${ROCE_UVERBS_EXTRA:-}; do
+        extra="$extra
+--device /dev/infiniband/$dev"
+    done
     cat <<EOF
 --detach --user 0:0
 --network host --pid host --ipc host
 --restart unless-stopped
 --ulimit memlock=-1 --cap-add IPC_LOCK
 --security-opt seccomp=unconfined
---device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm
---device /dev/infiniband/uverbs0
---device /dev/infiniband/uverbs2
---device /dev/infiniband/uverbs3
+--device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm${extra}
 --gpus all
 -v ${HF_HOME}:${HF_HOME}
 -v ${CORE_DIR}:${CORE_DIR}
