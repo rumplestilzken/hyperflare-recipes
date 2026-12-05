@@ -513,11 +513,14 @@ cmd_up() {
         return
     fi
     : >"$RUN_DIR/up.log"
+    # orbit writes its progress to stderr; capture both streams into the log so the
+    # instance name can be recovered below (stdout-only tee left it empty and the
+    # instance grep then tripped pipefail).
     controller_run orbit run "$(core_ref)" --cluster sparks --name "${GROUP_NAME:-hf-lane}" \
-        --detach "${trust[@]}" "${flags[@]}" | tee -a "$RUN_DIR/up.log"
+        --detach "${trust[@]}" "${flags[@]}" 2>&1 | tee -a "$RUN_DIR/up.log"
 
     local inst
-    inst=$(grep -oE 'hf-lane-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}' "$RUN_DIR/up.log" | head -1)
+    inst=$(grep -oE 'hf-lane-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}' "$RUN_DIR/up.log" | head -1 || true)
     local wait_s=${HEALTH_WAIT_SECONDS:-2400}
     say "up" "waiting for /health on $(rank0) (up to $((wait_s/60)) min; a cold single-rail distribution runs ~21 min)"
     local t0=$SECONDS last=0
