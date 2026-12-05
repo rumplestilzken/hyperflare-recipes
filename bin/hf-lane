@@ -33,6 +33,10 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 CONTROL_NAME=hf-controller
 AGENT_NAME=hf-agent
 PREP_NAME=hf-prep
+# The one-device sysfs view handed to the agent containers. NOT /tmp: a reboot
+# empties /tmp, and a container that starts before the symlink is re-made sees no
+# RDMA devices at all ("no active RDMA device has a RoCEv2 IPv4 GID").
+MASK_DIR=${SYSFS_MASK_DIR:-/home/${SSH_USER}/.cache/flare/infiniband}
 
 say()  { printf '\033[1m%s\033[0m %s\n' "${1:-}" "${2:-}"; }
 info() { printf '    %s\n' "$*"; }
@@ -314,7 +318,7 @@ cmd_build() {
 # roceP2p1s0f0/f1 (fabric B, 192.168.1.x). A second rail is opt-in and untested:
 # set ROCE_UVERBS_EXTRA="uverbs0 uverbs2 uverbs3" to reproduce the dual-rail plan.
 agent_args_version() { # changes whenever the container's device/image surface changes
-    echo "v3:${ROCE_UVERBS:-uverbs1}:${ROCE_UVERBS_EXTRA:-}:${SERVE_IMAGE}:${HIDE_FABRIC_B_DEV:-0}:${AGENT_CACHE}"
+    echo "v4:${ROCE_UVERBS:-uverbs1}:${ROCE_UVERBS_EXTRA:-}:${SERVE_IMAGE}:${HIDE_FABRIC_B_DEV:-0}:${AGENT_CACHE}:${MASK_DIR}:norestart"
 }
 
 agent_run_args() { # docker run flags shared by every node-side container
@@ -329,18 +333,20 @@ agent_run_args() { # docker run flags shared by every node-side container
     # its uverbs node is not mapped, every rank dies at
     # 'RoCE transport setup failed: RDMA device roceP2p1s0f1 not found'.
     # Present a one-device sysfs view instead of touching the host: each node prepares
-    # /tmp/hf-infiniband holding only the fabric-A symlink. This is NOT the host-flush
-    # mask (MASK_FABRIC_B, which stays 0): nothing on the host changes.
+    # ${MASK_DIR} holding only the fabric-A symlink. This is NOT the host-flush
+    # mask (MASK_FABRIC_B, which stays 0): nothing on the host changes. The dir is
+    # persistent on purpose — /tmp is empty after a reboot and docker would hand
+    # the container a blank /sys/class/infiniband.
     local masksys=""
     if [[ ${HIDE_FABRIC_B_DEV:-0} != 0 ]]; then
         masksys="
--v /tmp/hf-infiniband:/sys/class/infiniband:ro"
+-v ${MASK_DIR}:/sys/class/infiniband:ro"
     fi
     cat <<EOF
 --label hf-lane.args=$(agent_args_version)
 --detach --user 0:0
 --network host --pid host --ipc host
---restart unless-stopped
+--restart no
 --ulimit memlock=-1 --cap-add IPC_LOCK
 --security-opt seccomp=unconfined
 --device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm${extra}${masksys}
@@ -376,12 +382,26 @@ cmd_agent_serve() {
 set -e
 mkdir -p "\$HOME/.config/flare" "\$HOME/.cache/flare"
 if [ "${HIDE_FABRIC_B_DEV:-0}" != 0 ]; then
-    mkdir -p /tmp/hf-infiniband
-    ln -sfn "\$(readlink -f /sys/class/infiniband/${ROCE_HCA})" /tmp/hf-infiniband/${ROCE_HCA}
+    mkdir -p "$MASK_DIR"
+    target="\$(readlink -f /sys/class/infiniband/${ROCE_HCA})"
+    { [ -n "\$target" ] && [ -d "\$target" ]; } || { echo "no /sys/class/infiniband/${ROCE_HCA} on \$HOSTNAME" >&2; exit 1; }
+    ln -sfn "\$target" "$MASK_DIR/${ROCE_HCA}"
 fi
 docker rm -f $AGENT_NAME >/dev/null 2>&1 || true
 docker run -d --name $AGENT_NAME $(agent_run_args | tr '\n' ' ') $SERVE_IMAGE \
     agent --listen 0.0.0.0:${AGENT_PORT} --core-cache ${AGENT_CACHE} >/dev/null
+REMOTE
+}
+
+mask_prepare() { # idempotent: refresh the one-device sysfs view on a node, agent or not
+    local node=$1
+    [[ ${HIDE_FABRIC_B_DEV:-0} != 0 ]] || return 0
+    on_node "$node" bash -s <<REMOTE
+set -e
+mkdir -p "$MASK_DIR"
+target="\$(readlink -f /sys/class/infiniband/${ROCE_HCA})"
+{ [ -n "\$target" ] && [ -d "\$target" ]; } || { echo "no /sys/class/infiniband/${ROCE_HCA} on \$HOSTNAME" >&2; exit 1; }
+ln -sfn "\$target" "$MASK_DIR/${ROCE_HCA}"
 REMOTE
 }
 
@@ -484,6 +504,11 @@ cmd_up() {
     fi
     local want
     want=$(agent_args_version)
+    for node in "${NODES[@]}"; do
+        # The sysfs view is a live bind mount: refresh it on every up so a container
+        # that survived a reboot (e.g. recreated by hand) cannot serve an empty one.
+        mask_prepare "$node" || die "$node: could not prepare the one-device sysfs view"
+    done
     for node in "${NODES[@]}"; do
         # A stale container silently keeps the flags it was created with, and the
         # rail set is chosen inside it: recreate whenever the args version differs.
