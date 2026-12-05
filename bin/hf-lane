@@ -165,6 +165,9 @@ container_up() { # container_up NODE NAME
 rank_args() { # common rank flags
     local args=(--host 0.0.0.0 --port "$HTTP_PORT" --max-concurrency "$MAX_CONCURRENCY")
     [[ ${KV_CACHE_LIMIT:-memory} != memory ]] && args+=(--kv-cache-limit "$KV_CACHE_LIMIT")
+    # Unified memory is shared with the kernel and driver; without a reserve the KV plan
+    # fills it and the host wedges at ~5% MemAvailable. Reserve is per-GPU serving headroom.
+    [[ -n ${MEMORY_LIMIT:-} ]] && args+=("--memory-limit=${MEMORY_LIMIT}")
     [[ -n ${EMBEDDING_TABLE_CACHE:-} ]] && args+=(--embedding-table-cache-size "$EMBEDDING_TABLE_CACHE")
     [[ ${MTP_DRAFT_TOKENS:-} =~ ^[0-9]+$ ]] && args+=(--mtp-draft-tokens "$MTP_DRAFT_TOKENS")
     [[ ${ROCE_RING:-0} == 1 ]] && args+=(--roce-ring)
