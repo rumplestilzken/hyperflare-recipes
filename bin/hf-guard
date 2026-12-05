@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# hf-guard — per-node watchdog for the Hyperflare lane.
+#
+# `bin/hf-lane guard start` (and every `up`) runs this on each Spark inside a
+# privileged container with the host PID namespace, so it can see and signal
+# the --pid host rank processes and read the kernel ring buffer.
+#
+# It never stops, removes or restarts a container. On a trip it DIVES OUT: the
+# rank process on THIS node gets SIGTERM (SIGKILL after the grace period), the
+# host keeps running, the group ends on every node because the peers lose this
+# rank, and every container stays up for analysis.
+#
+# Samples, one line every GUARD_INTERVAL s -> $GUARD_DIR/<host>.log:
+#   memory, load, rank pid:state:RSS, every ACPI thermal zone, NV_ERR count,
+#   and every GUARD_GPU_EVERY samples GPU temp,power,clock,memclock,util.
+# Kernel follower -> $GUARD_DIR/<host>.kern.log: every new kernel line.
+# Every line is fdatasync'd. A reset throws the page cache away (the 12-05
+# watch log ended in NUL bytes), and the last seconds before a reset are the
+# reason this log exists. bin/hf-monitor on orch also streams both files off
+# the node.
+#
+# Trips fire only while a rank runs. The guard acts once, then only samples
+# until it is re-armed (`hf-lane up` / `hf-lane guard start`):
+#   mem      MemAvailable <= GUARD_FLOOR_GIB on GUARD_FLOOR_SAMPLES samples in a row
+#   thermal  hottest ACPI zone >= GUARD_TEMP_C on GUARD_TEMP_SAMPLES samples in a row
+#   kernel   a new kernel line matching KERNEL_TRIP below
+# NV_ERR_NO_MEMORY is counted, never a trip: passing runs emit it routinely.
+# A kernel line carrying HFGUARD-SELFTEST walks the whole detection path
+# without signalling anything (`hf-lane guard selftest`).
+set -u
+
+GUARD_DIR=${GUARD_DIR:-/guard}
+HOST=${GUARD_HOST:-$(hostname -s)}
+INTERVAL=${GUARD_INTERVAL:-1}
+FLOOR_GIB=${GUARD_FLOOR_GIB:-8}
+FLOOR_SAMPLES=${GUARD_FLOOR_SAMPLES:-2}
+TEMP_C=${GUARD_TEMP_C:-95}
+TEMP_SAMPLES=${GUARD_TEMP_SAMPLES:-3}
+GRACE_S=${GUARD_GRACE_S:-10}
+MEM_GRACE_S=${GUARD_MEM_GRACE_S:-3}
+GPU_EVERY=${GUARD_GPU_EVERY:-5}
+RANK_RE='^/usr/local/bin/flare run .*--rank '
+KERNEL_TRIP='NVRM: Xid|fallen off the bus|blocked for more than [0-9]+ seconds|soft lockup|hard LOCKUP|detected stall|BUG: |Oops|Internal error:|Kernel panic|mlx5_core.*([Ff]atal|health compromised|internal error|cmd_exec timeout|unrecoverable)|AER: .*Uncorrected|\[Hardware Error\].*severity: (fatal|recoverable)|critical temperature|Out of memory: Killed|oom-kill:'
+# Self-test lines: these hosts drop userspace writes to /dev/kmsg, so the
+# self-test asks the kernel for its sysrq help text, a harmless real kernel line.
+SELFTEST_RE='HFGUARD-SELFTEST|sysrq: HELP'
+
+LOG=$GUARD_DIR/$HOST.log
+KLOG=$GUARD_DIR/$HOST.kern.log
+TRIGGER=$GUARD_DIR/.trigger
+NVE=$GUARD_DIR/.nve
+MARK=$GUARD_DIR/TRIPPED
+mkdir -p "$GUARD_DIR/forensics"
+: >"$TRIGGER"
+: >"$NVE"
+
+stamp() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+log() { printf '%s %s\n' "$(stamp)" "$*" >>"$LOG"; sync -d "$LOG" 2>/dev/null; }
+
+kernel_follow() { # dmesg --follow-new prints only what arrives after it starts; -oL so no line waits in a pipe buffer
+    stdbuf -oL dmesg --follow-new --time-format iso 2>>"$LOG" | while IFS= read -r line; do
+        printf '%s\n' "$line" >>"$KLOG"
+        sync -d "$KLOG" 2>/dev/null
+        [[ $line == *NV_ERR_NO_MEMORY* ]] && printf 1 >>"$NVE"
+        if [[ $line =~ $SELFTEST_RE ]]; then
+            printf 'SELFTEST %s\n' "$line" >>"$TRIGGER"
+        elif [[ $line =~ $KERNEL_TRIP ]]; then
+            printf 'TRIP %s\n' "$line" >>"$TRIGGER"
+            sync -d "$TRIGGER" 2>/dev/null
+        fi
+    done
+}
+
+trip() { # trip REASON DETAIL GRACE_S
+    local reason=$1 detail=$2 grace=$3 ts dir p left="" t0
+    armed=0
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    dir=$GUARD_DIR/forensics/$ts-$reason
+    mkdir -p "$dir"
+    printf '%s %s %s\n' "$ts" "$reason" "$detail" >"$MARK"
+    sync -d "$MARK" 2>/dev/null
+    log "TRIP $reason: $detail | diving out of rank pid(s) ${ranks}; containers stay up; forensics $dir"
+    # State at the moment of the trip, before anything is signalled.
+    cat /proc/meminfo >"$dir/meminfo" 2>&1
+    ps -eo pid,ppid,stat,etime,rss,pcpu,args --sort=-rss 2>&1 | head -60 >"$dir/ps.txt"
+    for p in $ranks; do
+        { cat "/proc/$p/status"; echo "--- wchan: $(cat "/proc/$p/wchan" 2>/dev/null)"
+          echo "--- kernel stack"; cat "/proc/$p/stack"; } >"$dir/rank-$p.txt" 2>&1
+    done
+    tail -n 300 "$LOG" >"$dir/samples.txt" 2>/dev/null
+    tail -n 200 "$KLOG" >"$dir/kern-tail.txt" 2>/dev/null
+    sync
+    # Dive out. SIGTERM lets the rank close its sessions, so the peers end too.
+    # shellcheck disable=SC2086
+    kill -TERM $ranks 2>/dev/null
+    t0=$SECONDS
+    while (( SECONDS - t0 < grace )); do
+        left=$(pgrep -f "$RANK_RE" | tr '\n' ' ')
+        [[ -z ${left// /} ]] && break
+        sleep 0.5
+    done
+    if [[ -n ${left// /} ]]; then
+        log "rank pid(s) $left still alive after ${grace}s: SIGKILL"
+        # shellcheck disable=SC2086
+        kill -KILL $left 2>/dev/null
+        sleep 2
+        left=$(pgrep -f "$RANK_RE" | tr '\n' ' ')
+    fi
+    if [[ -n ${left// /} ]]; then
+        # Uninterruptible: the rank is inside the driver. Record where.
+        log "rank pid(s) $left survive SIGKILL (uninterruptible); dumping blocked tasks to the kernel log"
+        echo w >/proc/sysrq-trigger 2>/dev/null
+        for p in $left; do
+            { cat "/proc/$p/status"; echo "--- kernel stack"; cat "/proc/$p/stack"; } >"$dir/stuck-$p.txt" 2>&1
+        done
+    else
+        log "dive-out complete in $((SECONDS - t0))s: no rank left on this node; host up; containers untouched"
+    fi
+    timeout 20 nvidia-smi -q >"$dir/nvidia-smi.txt" 2>&1
+    dmesg --time-format iso 2>/dev/null | tail -n 500 >"$dir/dmesg.txt"
+    cat /proc/meminfo >"$dir/meminfo.after" 2>&1
+    sync
+    log "forensics written: $dir"
+}
+
+armed=1
+if [[ -s $MARK ]]; then
+    armed=0
+    log "previous trip not acknowledged ($(cat "$MARK")); sampling only until re-armed"
+fi
+kernel_follow &
+follower=$!
+log "guard start host=$HOST armed=$armed floor=${FLOOR_GIB}GiBx${FLOOR_SAMPLES} temp=${TEMP_C}Cx${TEMP_SAMPLES} grace=${GRACE_S}s mem_grace=${MEM_GRACE_S}s interval=${INTERVAL}s"
+
+low=0 hot=0 tick=0 gpu=- ranks=""
+while :; do
+    if ! kill -0 "$follower" 2>/dev/null; then
+        log "kernel follower exited; restarting it"
+        kernel_follow &
+        follower=$!
+    fi
+    read -r avail free cached sunr < <(awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} /^Cached:/{c=$2} /^SUnreclaim:/{u=$2} END{print a+0, f+0, c+0, u+0}' /proc/meminfo)
+    ranks=$(pgrep -f "$RANK_RE" | tr '\n' ' ')
+    ranks=${ranks% }
+    rinfo=""
+    for p in $ranks; do
+        st=$(awk '/^State:/{print $2}' "/proc/$p/status" 2>/dev/null)
+        rss=$(awk '/^VmRSS:/{print int($2/1024)}' "/proc/$p/status" 2>/dev/null)
+        rinfo+="$p:${st:-?}:${rss:-0}M,"
+    done
+    tz="" tmax=0
+    for z in /sys/class/thermal/thermal_zone*/temp; do
+        t=$(( $(cat "$z" 2>/dev/null || echo 0) / 1000 ))
+        tz+="$t,"
+        (( t > tmax )) && tmax=$t
+    done
+    if (( tick % GPU_EVERY == 0 )); then
+        gpu=$(timeout 4 nvidia-smi --query-gpu=temperature.gpu,power.draw,clocks.gr,clocks.mem,utilization.gpu \
+              --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+        [[ -n $gpu ]] || gpu=NOREPLY
+    fi
+    printf '%s avail=%dM free=%dM cached=%dM sunreclaim=%dM load=%s tmax=%dC tz=%s gpu=%s nve=%d ranks=%s\n' \
+        "$(stamp)" $((avail / 1024)) $((free / 1024)) $((cached / 1024)) $((sunr / 1024)) \
+        "$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ',')" "$tmax" "${tz%,}" "$gpu" \
+        "$(stat -c %s "$NVE" 2>/dev/null || echo 0)" "${rinfo%,}" >>"$LOG"
+    sync -d "$LOG" 2>/dev/null
+
+    if [[ -s $TRIGGER ]]; then
+        lines=$(cat "$TRIGGER")
+        : >"$TRIGGER"
+        selftest=$(grep -m1 '^SELFTEST ' <<<"$lines")
+        real=$(grep -m1 '^TRIP ' <<<"$lines")
+        real=${real#TRIP }
+        [[ -n $selftest ]] && log "SELFTEST kernel line detected: ${selftest#SELFTEST }"
+        if [[ -n $real ]]; then
+            if (( armed )) && [[ -n $ranks ]]; then
+                trip kernel "$real" "$GRACE_S"
+            else
+                log "KERNEL-ALERT (no action: armed=$armed rank=${ranks:-none}): $real"
+            fi
+        fi
+    fi
+    if (( armed )) && [[ -n $ranks ]]; then
+        if (( avail <= FLOOR_GIB * 1048576 )); then low=$((low + 1)); else low=0; fi
+        if (( tmax >= TEMP_C )); then hot=$((hot + 1)); else hot=0; fi
+        if (( low >= FLOOR_SAMPLES )); then
+            trip mem "MemAvailable $((avail / 1024)) MiB <= ${FLOOR_GIB} GiB for $low samples" "$MEM_GRACE_S"
+        elif (( hot >= TEMP_SAMPLES )); then
+            trip thermal "hottest zone ${tmax} C >= ${TEMP_C} C for $hot samples (zones ${tz%,}; gpu $gpu)" "$GRACE_S"
+        fi
+    else
+        low=0 hot=0
+    fi
+    tick=$((tick + 1))
+    sleep "$INTERVAL"
+done

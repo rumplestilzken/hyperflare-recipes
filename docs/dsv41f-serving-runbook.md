@@ -366,3 +366,77 @@ wedged twice). The engine's own per-GPU flag does work: `MEMORY_LIMIT=-16g` in
 all four Sparks report **15.2–16.0 GiB MemAvailable** instead of 6.9–7.9 GiB,
 with the same start times. `KV_PAGES=100000` still caps the pool (~12.8M tokens);
 it is the next lever if more headroom is ever needed.
+
+## Head-node failures, node guards and the orch monitor (12-05)
+
+spark1 (rank 0) went down four times on 12-05: 12:21 PM, 1:13 PM, 2:43 PM,
+3:02 PM. What the evidence says:
+
+- The last two happened with **15 GiB MemAvailable** (the 16 GiB reserve held),
+  so memory pressure is ruled out for them.
+- **Nothing was logged first**, on any of them: no NVRM/Xid, hung task, lockup,
+  RCU stall, AER, thermal or OOM line; no pstore record; no BERT/GHES firmware
+  error at the next boot. The SBSA watchdog did not cause the resets (no
+  "System reset by WDT", CARDRESET boot status 0).
+- Wedge 3: last journal write 2:43:27 PM, next kernel boot 2:44:36 PM — 69 s,
+  shorter than the 60 s watchdog plus boot. The box **reset itself**; it did
+  not hang.
+- **spark1 runs hottest**: idle 53–56 °C against 40–49 °C on the peers, and it
+  booted at 66–68 °C after wedge 3.
+
+Leading hypotheses: heat or power at the head node under load. No software
+guard can pre-empt an instantaneous reset. What the guard does is catch every
+failure that warns, and record the last second of the ones that don't.
+
+### hf-guard (every Spark)
+
+`bin/hf-guard` runs in a privileged container `hf-guard` (`--pid host`,
+`--network none`, `--restart no`), started by every `up` and by
+`bin/hf-lane guard start`. `up` refuses to launch unless all four are armed
+(`GUARD=0` overrides). Every second it writes one fsync'd sample to
+`~/flare-runtime/guard/<host>.log` (memory, load, rank pid:state:RSS, all seven
+ACPI zones, GPU temp/power/clock/util every 5 s, NV_ERR count) and follows the
+kernel log into `<host>.kern.log`.
+
+Trips, only while a rank runs (knobs in `conf/lane.env`):
+
+| trip | condition |
+|---|---|
+| mem | MemAvailable ≤ `GUARD_FLOOR_GIB` (8) on 2 samples in a row |
+| thermal | hottest ACPI zone ≥ `GUARD_TEMP_C` (95) on 3 samples |
+| kernel | GPU Xid / fell off the bus, hung task, soft/hard lockup, RCU stall, BUG/Oops, mlx5 fatal, AER uncorrected, fatal hardware error, critical temperature, OOM kill |
+
+On a trip it **dives out**: forensic snapshot to
+`~/flare-runtime/guard/forensics/<UTC>-<reason>/` (meminfo before/after, ps,
+the rank's status and kernel stack, `nvidia-smi -q`, kernel log, last samples),
+marker `TRIPPED`, then SIGTERM to the rank on that node (SIGKILL after 10 s, 3 s
+for memory). If the rank survives SIGKILL it is in the driver: the guard dumps
+blocked tasks (sysrq w). **No container is stopped or removed**; the peers'
+ranks exit when they lose this one, their agents stay up, and nothing
+restarts. The guard acts once, then only samples until the next `up` re-arms
+it (`up` archives the old marker under `forensics/acked-<UTC>/`).
+
+Verified 12-05: `guard selftest` (sysrq help text as a harmless real kernel
+line) was detected on all four and reached orch's event log within one poll.
+A drill on spark1 (decoy process named like a rank, separate guard instance
+with a 500 GiB floor) tripped in ~1 s, SIGTERMed the decoy (gone in < 0.5 s),
+wrote the full forensic set, and left the decoy's container running.
+Note: these hosts accept `/dev/kmsg` writes; through `on_node`, `sh -c '…'`
+must be ONE quoted string, or ssh runs the redirect on the host.
+
+### hf-monitor (orch)
+
+`bin/hf-monitor`, started by every `up` or `bin/hf-lane monitor start`, keeps
+the evidence off the Sparks in `~/flare-runtime/monitor/` on orch: live copies
+of every node's guard samples and kernel log (they end where the node's
+network did, not where its page cache was last flushed), `events.log` (local
+12-hour time), `metrics.log` (KV pages, requests, tokens, per-node hottest
+zone/GPU/MemAvailable every 30 s), and an `incidents/<UTC>-<kind>/` snapshot on
+every failure. It mails once per failure (node down, /health down 30 s, guard
+TRIP/KERNEL-ALERT) and once on recovery via `bin/hf-notify` (same SMTP path
+as the spark hardware report; secret read from Vaultwarden at send time).
+It restarts nothing.
+
+Host-level layers from the 11-16 sglang lane remain in place on all four:
+`vm.min_free_kbytes=1 GiB`, `vm.oom_kill_allocating_task=1`, earlyoom
+(`-m 2`), and the SBSA hardware watchdog (systemd `RuntimeWatchdogSec=60s`).

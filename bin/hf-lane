@@ -16,6 +16,8 @@
 #   bin/hf-lane down             stop the group, then the agents
 #   bin/hf-lane status           group state, per-rank health, memory, engram counters
 #   bin/hf-lane monitor          continuous status with alert thresholds
+#   bin/hf-lane monitor start|stop|status         orch-side evidence monitor (bin/hf-monitor)
+#   bin/hf-lane guard start|stop|status|selftest  per-node guards (bin/hf-guard)
 #   bin/hf-lane bench ...        run tools/bench_lane.py against rank zero
 #   bin/hf-lane validate-model   probe the checkpoint path, host and container
 #   bin/hf-lane prep --ranks 4   multi-host `ignition export` on the four nodes
@@ -514,6 +516,20 @@ cmd_up() {
     fi
     local want
     want=$(agent_args_version)
+    if (( ! dry )); then
+        # Guards first: a node that cannot be guarded does not serve. Each guard
+        # dives out of its rank when the host is in danger and leaves every
+        # container up; `guard start` archives a previous unacknowledged trip.
+        if [[ ${GUARD:-1} == 1 ]]; then
+            for node in "${NODES[@]}"; do
+                guard_start "$node" || die "$node: hf-guard did not start; refusing to launch an unguarded lane (GUARD=0 in lane.env overrides)"
+                say "up" "$node: guard armed"
+            done
+        else
+            warn "GUARD=0: launching WITHOUT node guards"
+        fi
+        ( cmd_monitord start ) || warn "controller monitor did not start; see ${MON_DIR:-$HOME/flare-runtime/monitor}/hf-monitor.out"
+    fi
     for node in "${NODES[@]}"; do
         # The sysfs view is a live bind mount: refresh it on every up so a container
         # that survived a reboot (e.g. recreated by hand) cannot serve an empty one.
@@ -528,6 +544,8 @@ cmd_up() {
             :
         else
             say "up" "$node: agent flags ${have:-none} -> $want, recreating"
+            # The old container's log is the record of the last run on this node: keep it.
+            on_node "$node" "docker inspect $AGENT_NAME >/dev/null 2>&1 && mkdir -p ~/flare-runtime/forensics && docker logs -t $AGENT_NAME > ~/flare-runtime/forensics/$AGENT_NAME-\$(date -u +%Y%m%dT%H%M%SZ).log 2>&1" || true
             cmd_agent_serve "$node"
         fi
     done
@@ -596,6 +614,7 @@ cmd_down() {
     sleep 2
     for node in "${NODES[@]}"; do
         node_docker "$node" exec "$AGENT_NAME" pkill -KILL -f 'flare .*--rank' >/dev/null 2>&1 || true
+        on_node "$node" "docker inspect $AGENT_NAME >/dev/null 2>&1 && mkdir -p ~/flare-runtime/forensics && docker logs -t $AGENT_NAME > ~/flare-runtime/forensics/$AGENT_NAME-\$(date -u +%Y%m%dT%H%M%SZ).log 2>&1" || true
         node_docker "$node" rm -f "$AGENT_NAME" >/dev/null 2>&1 || true
     done
     say "ok" "lane stopped"
@@ -654,6 +673,114 @@ cmd_monitor() {
         curl -fsS --max-time 2 "$(http_url)/health" >/dev/null 2>&1 && echo "rank0: healthy" || echo "rank0: UNREACHABLE"
         sleep "${MONITOR_INTERVAL:-5}"
     done
+}
+
+# ---------------------------------------------------------------- guard / monitor daemon
+
+GUARD_NAME=${GUARD_NAME:-hf-guard}
+
+guard_env() { # -e flags for the guard container from the GUARD_* knobs in lane.env
+    local v
+    for v in GUARD_INTERVAL GUARD_FLOOR_GIB GUARD_FLOOR_SAMPLES GUARD_TEMP_C GUARD_TEMP_SAMPLES \
+             GUARD_GRACE_S GUARD_MEM_GRACE_S GUARD_GPU_EVERY; do
+        [[ -n ${!v:-} ]] && printf -- '-e %s=%s ' "$v" "${!v}"
+    done
+    return 0
+}
+
+guard_start() { # guard_start NODE: archive an unacknowledged trip, (re)start the guard, prove it samples
+    local node=$1 dir="/home/${SSH_USER}/flare-runtime/guard" host before now i
+    host=$(on_node "$node" hostname -s) || return 1
+    on_node "$node" "mkdir -p $dir/forensics ~/.local/bin" || return 1
+    # A trip marker means the last run dove out: keep it beside its forensics and say so.
+    on_node "$node" "if [ -s $dir/TRIPPED ]; then d=$dir/forensics/acked-\$(date -u +%Y%m%dT%H%M%SZ); mkdir -p \$d; mv $dir/TRIPPED \$d/; echo \"    $node: previous trip archived to \$d: \$(cat \$d/TRIPPED)\"; fi" || true
+    on_node "$node" "cat > ~/.local/bin/hf-guard && chmod 755 ~/.local/bin/hf-guard" <"$ROOT/bin/hf-guard" || return 1
+    node_docker "$node" rm -f "$GUARD_NAME" >/dev/null 2>&1 || true
+    before=$(on_node "$node" "cat $dir/$host.log 2>/dev/null | wc -l") || before=0
+    on_node "$node" "docker run -d --name $GUARD_NAME --restart no --privileged --pid host --network none --gpus all \
+        --user 0:0 --label hf-lane.role=guard -e GUARD_DIR=/guard -e GUARD_HOST=$host $(guard_env) \
+        -v $dir:/guard -v /home/${SSH_USER}/.local/bin/hf-guard:/hf-guard:ro \
+        --entrypoint /bin/bash $SERVE_IMAGE /hf-guard" >/dev/null || return 1
+    # Armed means sampling: its start line plus at least one sample in its own log.
+    for i in {1..15}; do
+        now=$(on_node "$node" "cat $dir/$host.log 2>/dev/null | wc -l") || now=0
+        (( ${now:-0} >= ${before:-0} + 2 )) && return 0
+        sleep 1
+    done
+    return 1
+}
+
+cmd_guard() {
+    need_env
+    local sub=${1:-status} node tok
+    case $sub in
+        start)
+            for node in "${NODES[@]}"; do
+                guard_start "$node" || die "$node: hf-guard did not start"
+                say "guard" "$node: armed"
+            done ;;
+        stop)
+            for node in "${NODES[@]}"; do node_docker "$node" rm -f "$GUARD_NAME" >/dev/null 2>&1 || true; done
+            warn "guards stopped: no node is protected until 'guard start' or 'up'" ;;
+        status)
+            for node in "${NODES[@]}"; do
+                printf '%-7s %-8s %s\n' "$node" \
+                    "$(node_docker "$node" inspect -f '{{.State.Status}}' "$GUARD_NAME" 2>/dev/null || echo absent)" \
+                    "$(on_node "$node" "cat ~/flare-runtime/guard/TRIPPED 2>/dev/null || echo 'no trip |'; tail -n 1 ~/flare-runtime/guard/\$(hostname -s).log 2>/dev/null | cut -c1-230" | tr '\n' ' ')"
+            done ;;
+        selftest)
+            # A real kernel line walks the follower -> trigger -> log path on every node
+            # (and the orch copy) without signalling anything. These hosts drop userspace
+            # writes to /dev/kmsg, so the line is the kernel's own sysrq help text.
+            local before=()
+            for node in "${NODES[@]}"; do
+                before+=("$(on_node "$node" "grep -c 'SELFTEST kernel line detected' ~/flare-runtime/guard/\$(hostname -s).log 2>/dev/null || true")")
+                # One quoted string: ssh flattens argv, which would run the redirect on the host.
+                on_node "$node" "docker exec $GUARD_NAME sh -c 'echo h > /proc/sysrq-trigger'" || warn "$node: could not trigger the selftest line"
+            done
+            sleep 4
+            local i=0 after
+            for node in "${NODES[@]}"; do
+                after=$(on_node "$node" "grep -c 'SELFTEST kernel line detected' ~/flare-runtime/guard/\$(hostname -s).log 2>/dev/null || true")
+                if (( ${after:-0} > ${before[i]:-0} )); then
+                    say "guard" "$node: kernel follower saw the selftest line (no action taken)"
+                else
+                    warn "$node: selftest line NOT detected"
+                fi
+                i=$((i + 1))
+            done ;;
+        *) die "usage: hf-lane guard start|stop|status|selftest" ;;
+    esac
+}
+
+cmd_monitord() { # monitor start|stop|status: the orch-side bin/hf-monitor daemon
+    need_env
+    require_controller
+    local mon=${MON_DIR:-$HOME/flare-runtime/monitor} pid node f age
+    mkdir -p "$mon"
+    pid=$(cat "$mon/hf-monitor.pid" 2>/dev/null || true)
+    case $1 in
+        start)
+            if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+                say "monitor" "running (pid $pid); evidence in $mon"
+                return 0
+            fi
+            setsid nohup "$ROOT/bin/hf-monitor" >>"$mon/hf-monitor.out" 2>&1 </dev/null &
+            sleep 3
+            pid=$(cat "$mon/hf-monitor.pid" 2>/dev/null || true)
+            [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || die "hf-monitor did not start; see $mon/hf-monitor.out"
+            say "monitor" "started (pid $pid); evidence in $mon" ;;
+        stop)
+            if [[ -n $pid ]] && kill "$pid" 2>/dev/null; then say "monitor" "stopped (pid $pid)"; else say "monitor" "not running"; fi ;;
+        status)
+            if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then say "monitor" "running (pid $pid)"; else warn "monitor not running"; fi
+            for node in "${NODES[@]}"; do
+                f=$mon/$node.samples.log
+                age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
+                printf '    %-7s guard samples on orch last written %ss ago\n' "$node" "$age"
+            done
+            tail -n 6 "$mon/events.log" 2>/dev/null | sed 's/^/    /' || true ;;
+    esac
 }
 
 # ---------------------------------------------------------------- validate-model
@@ -841,7 +968,7 @@ cmd_shell() {
         --entrypoint /bin/bash "$SERVE_IMAGE"
 }
 
-usage() { sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 main() {
     local cmd=${1:-}; shift || true
@@ -852,7 +979,8 @@ main() {
         up) cmd_up "$@" ;;
         down) cmd_down "$@" ;;
         status) cmd_status "$@" ;;
-        monitor) cmd_monitor "$@" ;;
+        monitor) case ${1:-} in start|stop|status) cmd_monitord "$@" ;; *) cmd_monitor "$@" ;; esac ;;
+        guard) cmd_guard "$@" ;;
         bench) cmd_bench "$@" ;;
         validate-model) cmd_validate_model "$@" ;;
         prep) cmd_prep "$@" ;;

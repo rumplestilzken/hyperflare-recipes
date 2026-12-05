@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# hf-monitor — controller-side monitor for the Hyperflare lane. Runs on orch,
+# detached, one instance (`bin/hf-lane monitor start|stop|status`; every `up`
+# starts it).
+#
+# It keeps the evidence OFF the Sparks. A node that resets loses its page
+# cache, so its own logs stop seconds early; these copies stop where its
+# network did. Files in $MON_DIR (default ~/flare-runtime/monitor):
+#   <node>.samples.log  live copy of that node's hf-guard samples (1 Hz)
+#   <node>.kern.log     live copy of that node's kernel log
+#   events.log          state changes, local 12-hour time: node reachability,
+#                       /health, guard TRIP / KERNEL-ALERT / SELFTEST lines, mail
+#   metrics.log         KV pool, requests, tokens + each node's hottest zone,
+#                       GPU reading and MemAvailable, every MON_METRICS s
+#   incidents/<UTC>-<kind>/  snapshot taken on every failure transition
+# Failures (a node stops answering, /health misses MON_DOWN_POLLS polls in a row
+# after it was healthy, a guard TRIP or KERNEL-ALERT) write an incident snapshot
+# and send ONE email (bin/hf-notify, at most one per kind per MON_MAIL_GAP s);
+# a recovery sends one more. It never restarts, stops or removes anything.
+set -u
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=/dev/null
+source "$ROOT/conf/lane.env"
+MON_DIR=${MON_DIR:-$HOME/flare-runtime/monitor}
+POLL=${MON_POLL:-10}
+DOWN_POLLS=${MON_DOWN_POLLS:-3}
+METRICS_EVERY=${MON_METRICS:-30}
+MAIL_GAP=${MON_MAIL_GAP:-600}
+AGENT=${AGENT_NAME:-hf-agent}
+URL="http://${RENDEZVOUS_HOST:-10.0.0.133}:${HTTP_PORT:-8000}"
+SSHO=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+
+mkdir -p "$MON_DIR/incidents"
+PIDF=$MON_DIR/hf-monitor.pid
+if [[ -s $PIDF ]] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
+    echo "hf-monitor already running (pid $(cat "$PIDF"))" >&2
+    exit 1
+fi
+echo $$ >"$PIDF"
+trap 'rm -f "$PIDF"; trap - TERM INT EXIT; kill 0' TERM INT EXIT
+
+event() { printf '%s %s\n' "$(date '+%Y-%m-%d %I:%M:%S %p %Z')" "$*" >>"$MON_DIR/events.log"; }
+
+declare -A last_mail
+notify() { # notify KEY SUBJECT BODY — at most one mail per KEY per MAIL_GAP s, sent in the background
+    local key=$1 subject=$2 body=$3
+    if [[ -n ${last_mail[$key]:-} ]] && (( SECONDS - last_mail[$key] < MAIL_GAP )); then
+        event "mail suppressed ($key, last one under ${MAIL_GAP}s ago): $subject"
+        return
+    fi
+    last_mail[$key]=$SECONDS
+    (
+        if printf '%s\n' "$body" | timeout 120 "$ROOT/bin/hf-notify" "$subject" - >>"$MON_DIR/hf-monitor.out" 2>&1; then
+            event "mail sent: $subject"
+        else
+            event "mail FAILED: $subject (see hf-monitor.out)"
+        fi
+    ) &
+}
+
+incident() { # incident KIND DETAIL -> prints the snapshot directory
+    local kind=$1 detail=$2 dir node
+    dir=$MON_DIR/incidents/$(date -u +%Y%m%dT%H%M%SZ)-$kind
+    mkdir -p "$dir"
+    printf '%s  %s\n' "$(date '+%Y-%m-%d %I:%M:%S %p %Z')" "$detail" >"$dir/what.txt"
+    for node in "${NODES[@]}"; do
+        tail -n 180 "$MON_DIR/$node.samples.log" >"$dir/$node.samples.tail" 2>/dev/null
+        tail -n 120 "$MON_DIR/$node.kern.log" >"$dir/$node.kern.tail" 2>/dev/null
+        timeout 30 ssh "${SSHO[@]}" "$SSH_USER@$node" \
+            "docker ps -a --format '{{.Names}} {{.Status}}'; echo '--- guard TRIPPED'; cat ~/flare-runtime/guard/TRIPPED 2>/dev/null; echo '--- $AGENT log tail'; docker logs -t --tail 150 $AGENT 2>&1" \
+            >"$dir/$node.node.txt" 2>&1 || echo "(unreachable from orch)" >>"$dir/$node.node.txt"
+    done
+    timeout 45 docker run --rm --network host --user 0:0 -v "$HOME/.config/flare:/home/flare/.config/flare" \
+        -e HOME=/home/flare "${CONTROLLER_IMAGE:-$SERVE_IMAGE}" orbit ls >"$dir/orbit-ls.txt" 2>&1
+    curl -fsS --max-time 5 "$URL/metrics" >"$dir/metrics.txt" 2>&1
+    echo "$dir"
+}
+
+follow() { # follow NODE KIND SUFFIX — stream ~/flare-runtime/guard/<host><SUFFIX> from the node, reconnecting
+    local node=$1 kind=$2 suffix=$3 out=$MON_DIR/$1.$2.log
+    while :; do
+        ssh "${SSHO[@]}" "$SSH_USER@$node" "exec tail -n 0 -F ~/flare-runtime/guard/\$(hostname -s)$suffix 2>/dev/null" >>"$out"
+        printf '%s hf-monitor: %s stream from %s lost; retrying\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$kind" "$node" >>"$out"
+        sleep 5
+    done
+}
+
+event "hf-monitor start (pid $$): nodes ${NODES[*]}; $URL/health every ${POLL}s, down after ${DOWN_POLLS} misses"
+for node in "${NODES[@]}"; do
+    follow "$node" samples .log &
+    follow "$node" kern .kern.log &
+done
+
+declare -A nstate off
+hstate=unknown fails=0 last_metrics=-100000
+while :; do
+    for node in "${NODES[@]}"; do
+        if timeout 3 bash -c "</dev/tcp/$node/22" 2>/dev/null; then s=up; else s=down; fi
+        prev=${nstate[$node]:-unknown}
+        if [[ $s != "$prev" ]]; then
+            nstate[$node]=$s
+            if [[ $prev == up && $s == down ]]; then
+                event "NODE DOWN: $node stopped answering"
+                d=$(incident "node-down-$node" "$node stopped answering on ssh")
+                notify "node-$node" "[hf-lane] $node DOWN" "$node stopped answering at $(date '+%I:%M:%S %p %Z').
+Last guard samples (orch copy):
+$(tail -n 8 "$MON_DIR/$node.samples.log" 2>/dev/null)
+
+Incident snapshot on orch: $d
+Nothing was restarted; containers are untouched."
+            elif [[ $prev == down && $s == up ]]; then
+                event "node back: $node"
+                notify "node-$node-up" "[hf-lane] $node back" "$node answers again at $(date '+%I:%M:%S %p %Z'). The lane is NOT restarted automatically."
+            else
+                event "node $node: $s"
+            fi
+        fi
+        # Guard lines that matter, read from the orch copy past the last offset.
+        f=$MON_DIR/$node.samples.log
+        size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        o=${off[$node]:--1}
+        (( o < 0 || size < o )) && o=$size
+        if (( size > o )); then
+            while IFS= read -r line; do
+                [[ -n $line ]] || continue
+                event "$node guard: $line"
+                case $line in
+                    *" SELFTEST "*) ;;
+                    *)
+                        d=$(incident "guard-$node" "$node guard: $line")
+                        notify "guard-$node" "[hf-lane] $node guard: $(grep -oE '(TRIP [a-z]+|KERNEL-ALERT)' <<<"$line" | head -1)" "$line
+
+Guard samples before it (orch copy):
+$(tail -n 12 "$f")
+
+Incident snapshot on orch: $d
+Forensics on the node: ~/flare-runtime/guard/forensics/
+Containers are left up for analysis; nothing was restarted." ;;
+                esac
+            done < <(tail -c +$((o + 1)) "$f" | grep -E ' (TRIP|KERNEL-ALERT|SELFTEST) ')
+        fi
+        off[$node]=$size
+    done
+
+    if curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1; then
+        if [[ $hstate == down ]]; then
+            event "HEALTH back after an outage"
+            notify health-up "[hf-lane] serving again" "/health answers again at $(date '+%I:%M:%S %p %Z')."
+        elif [[ $hstate != ok ]]; then
+            event "health ok"
+        fi
+        hstate=ok fails=0
+    else
+        fails=$((fails + 1))
+        if [[ $hstate == ok ]] && (( fails >= DOWN_POLLS )); then
+            hstate=down
+            event "HEALTH DOWN: $URL/health missed $fails polls"
+            d=$(incident health-down "$URL/health missed $fails polls")
+            notify health-down "[hf-lane] /health DOWN" "$URL/health stopped answering ($fails polls, ${POLL}s apart) at $(date '+%I:%M:%S %p %Z').
+Node states: $(for n in "${NODES[@]}"; do printf '%s=%s ' "$n" "${nstate[$n]:-?}"; done)
+
+Incident snapshot on orch: $d
+Nothing was restarted; containers are untouched."
+        fi
+    fi
+
+    if (( SECONDS - last_metrics >= METRICS_EVERY )); then
+        last_metrics=$SECONDS
+        m=$(curl -fsS --max-time 5 "$URL/metrics" 2>/dev/null | awk '/^flare_(active_requests|http_inflight_requests|free_kv_pages|total_kv_pages|cached_kv_pages|generated_tokens_last_minute) /{printf "%s=%s ", substr($1,7), $2}')
+        nodes=""
+        for node in "${NODES[@]}"; do
+            l=$(tail -n 1 "$MON_DIR/$node.samples.log" 2>/dev/null)
+            nodes+="$node $(grep -oE 'tmax=[0-9]+C' <<<"$l") $(grep -oE 'gpu=[^ ]+' <<<"$l") $(grep -oE 'avail=[0-9]+M' <<<"$l") | "
+        done
+        printf '%s %s| %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${m:-metrics=unavailable }" "${nodes% | }" >>"$MON_DIR/metrics.log"
+    fi
+    sleep "$POLL"
+done

@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""hf-notify SUBJECT [BODY|-]   send one plain-text email to the operator.
+hf-notify --check               log in and quit (proves the path, sends nothing).
+
+Same path as ~/.hermes/scripts/spark_hardware_report.py: STARTTLS to
+mx.rumplestilzken.com:587 as admin@rumplestilzken.com -> me@rumplestilzken.com.
+The login secret is read from Vaultwarden at send time and never stored."""
+import os
+import smtplib
+import ssl
+import subprocess
+import sys
+from datetime import datetime, timezone
+from email.message import EmailMessage
+
+FROM = os.environ.get("HF_NOTIFY_FROM", "admin@rumplestilzken.com")
+TO = os.environ.get("HF_NOTIFY_TO", "me@rumplestilzken.com")
+HOST = os.environ.get("HF_NOTIFY_SMTP", "mx.rumplestilzken.com")
+PORT = int(os.environ.get("HF_NOTIFY_PORT", "587"))
+ITEM = os.environ.get("HF_NOTIFY_VAULT_ITEM", "SHARED WORD — sudo on every host")
+
+
+def secret() -> str:
+    p = subprocess.run(["vault", "get", "password", ITEM], capture_output=True, text=True, timeout=60)
+    pw = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""
+    if not pw:
+        raise RuntimeError(f"vault read failed: {p.stderr.strip()[:200]}")
+    return pw
+
+
+def session(pw: str) -> smtplib.SMTP:
+    s = smtplib.SMTP(HOST, PORT, timeout=25)
+    s.ehlo()
+    s.starttls(context=ssl.create_default_context())
+    s.ehlo()
+    s.login(FROM, pw)
+    return s
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        pw = secret()
+        if sys.argv[1] == "--check":
+            with session(pw):
+                pass
+            print(f"hf-notify: login ok as {FROM} via {HOST}:{PORT}")
+            return 0
+        body = sys.stdin.read() if len(sys.argv) < 3 or sys.argv[2] == "-" else sys.argv[2]
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = FROM, TO, sys.argv[1]
+        msg["Date"] = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000")
+        msg.set_content(body)
+        with session(pw) as s:
+            s.send_message(msg)
+        return 0
+    except Exception as e:  # the monitor logs this; a failed email must not stop it
+        print(f"hf-notify: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
