@@ -314,7 +314,7 @@ cmd_build() {
 # roceP2p1s0f0/f1 (fabric B, 192.168.1.x). A second rail is opt-in and untested:
 # set ROCE_UVERBS_EXTRA="uverbs0 uverbs2 uverbs3" to reproduce the dual-rail plan.
 agent_args_version() { # changes whenever the container's device/image surface changes
-    echo "v1:${ROCE_UVERBS:-uverbs1}:${ROCE_UVERBS_EXTRA:-}:${SERVE_IMAGE}"
+    echo "v2:${ROCE_UVERBS:-uverbs1}:${ROCE_UVERBS_EXTRA:-}:${SERVE_IMAGE}:${HIDE_FABRIC_B_DEV:-0}"
 }
 
 agent_run_args() { # docker run flags shared by every node-side container
@@ -324,6 +324,18 @@ agent_run_args() { # docker run flags shared by every node-side container
         extra="$extra
 --device /dev/infiniband/$dev"
     done
+    # Discovery reads /sys/class/infiniband (the host's view survives --network host),
+    # while ibv only sees the mapped uverbs nodes. If fabric B has an IPv4 endpoint but
+    # its uverbs node is not mapped, every rank dies at
+    # 'RoCE transport setup failed: RDMA device roceP2p1s0f1 not found'.
+    # Present a one-device sysfs view instead of touching the host: each node prepares
+    # /tmp/hf-infiniband holding only the fabric-A symlink. This is NOT the host-flush
+    # mask (MASK_FABRIC_B, which stays 0): nothing on the host changes.
+    local masksys=""
+    if [[ ${HIDE_FABRIC_B_DEV:-0} != 0 ]]; then
+        masksys="
+-v /tmp/hf-infiniband:/sys/class/infiniband:ro"
+    fi
     cat <<EOF
 --label hf-lane.args=$(agent_args_version)
 --detach --user 0:0
@@ -331,7 +343,7 @@ agent_run_args() { # docker run flags shared by every node-side container
 --restart unless-stopped
 --ulimit memlock=-1 --cap-add IPC_LOCK
 --security-opt seccomp=unconfined
---device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm${extra}
+--device /dev/infiniband/${ROCE_UVERBS:-uverbs1} --device /dev/infiniband/rdma_cm${extra}${masksys}
 --gpus all
 -v ${HF_HOME}:${HF_HOME}
 -v ${CORE_DIR}:${CORE_DIR}
@@ -362,7 +374,11 @@ cmd_agent_serve() {
     local node=$1
     on_node "$node" bash -s <<REMOTE
 set -e
-mkdir -p "$HOME/.config/flare" "$HOME/.cache/flare"
+mkdir -p "\$HOME/.config/flare" "\$HOME/.cache/flare"
+if [ "${HIDE_FABRIC_B_DEV:-0}" != 0 ]; then
+    mkdir -p /tmp/hf-infiniband
+    ln -sfn "\$(readlink -f /sys/class/infiniband/${ROCE_HCA})" /tmp/hf-infiniband/${ROCE_HCA}
+fi
 docker rm -f $AGENT_NAME >/dev/null 2>&1 || true
 docker run -d --name $AGENT_NAME $(agent_run_args | tr '\n' ' ') $SERVE_IMAGE \
     agent --listen 0.0.0.0:${AGENT_PORT} --core-cache ${AGENT_CACHE} >/dev/null
