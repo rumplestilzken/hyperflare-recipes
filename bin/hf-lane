@@ -314,7 +314,7 @@ cmd_build() {
 # roceP2p1s0f0/f1 (fabric B, 192.168.1.x). A second rail is opt-in and untested:
 # set ROCE_UVERBS_EXTRA="uverbs0 uverbs2 uverbs3" to reproduce the dual-rail plan.
 agent_args_version() { # changes whenever the container's device/image surface changes
-    echo "v2:${ROCE_UVERBS:-uverbs1}:${ROCE_UVERBS_EXTRA:-}:${SERVE_IMAGE}:${HIDE_FABRIC_B_DEV:-0}"
+    echo "v3:${ROCE_UVERBS:-uverbs1}:${ROCE_UVERBS_EXTRA:-}:${SERVE_IMAGE}:${HIDE_FABRIC_B_DEV:-0}:${AGENT_CACHE}"
 }
 
 agent_run_args() { # docker run flags shared by every node-side container
@@ -501,24 +501,48 @@ cmd_up() {
     controller_run orbit run "$(core_ref)" --cluster sparks --name "${GROUP_NAME:-hf-lane}" \
         --detach "${trust[@]}" "${flags[@]}" | tee -a "$RUN_DIR/up.log"
 
-    say "up" "waiting for /health on $(rank0)"
-    for i in {1..600}; do
+    local inst
+    inst=$(grep -oE 'hf-lane-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}' "$RUN_DIR/up.log" | head -1)
+    local wait_s=${HEALTH_WAIT_SECONDS:-2400}
+    say "up" "waiting for /health on $(rank0) (up to $((wait_s/60)) min; a cold single-rail distribution runs ~21 min)"
+    local t0=$SECONDS last=0
+    while (( SECONDS - t0 < wait_s )); do
         if curl -fsS --max-time 3 "$(http_url)/health" >/dev/null 2>&1; then
-            say "ok" "rank zero healthy after ${i}s"
+            say "ok" "rank zero healthy after $((SECONDS - t0))s"
             curl -fsS "$(http_url)/v1/models" || true
             return
         fi
-        sleep 1
+        # Fail fast only when the group itself died — a slow load is not a failure.
+        if [[ -n $inst ]] && controller_run orbit ls 2>/dev/null | awk -v i="$inst" '$2==i' | grep -q 'exited with status'; then
+            controller_run orbit ls 2>/dev/null | awk -v i="$inst" '$2==i' | sed 's/^/    /' >&2
+            die "group $inst exited before becoming healthy; try: bin/hf-lane logs $(rank0)"
+        fi
+        if (( SECONDS - t0 - last >= 30 )); then
+            last=$((SECONDS - t0))
+            say "up" "still loading ($((SECONDS - t0))s elapsed)"
+        fi
+        sleep 5
     done
-    die "rank zero did not become healthy; try: bin/hf-lane logs $(rank0)"
+    die "rank zero did not become healthy after ${wait_s}s; try: bin/hf-lane logs $(rank0)"
 }
 
 cmd_down() {
     need_env
     require_controller
     say "down" "stopping group"
-    controller_run orbit stop "${GROUP_NAME:-hf-lane}" || warn "no running group to stop"
+    # A launched group is a timestamped instance, not the name given at launch.
+    local inst
+    inst=$(controller_run orbit ls 2>/dev/null | awk '/^hf-lane[[:space:]]/ {print $2; exit}')
+    [[ -n $inst ]] || inst=${GROUP_NAME:-hf-lane}
+    controller_run orbit stop "$inst" || warn "no running group to stop"
+    # Ranks run with --pid host, so removing the agent would orphan them and they
+    # would keep the GPU memory. Sweep them from inside the agent (root) first.
     for node in "${NODES[@]}"; do
+        node_docker "$node" exec "$AGENT_NAME" pkill -TERM -f 'flare .*--rank' >/dev/null 2>&1 || true
+    done
+    sleep 2
+    for node in "${NODES[@]}"; do
+        node_docker "$node" exec "$AGENT_NAME" pkill -KILL -f 'flare .*--rank' >/dev/null 2>&1 || true
         node_docker "$node" rm -f "$AGENT_NAME" >/dev/null 2>&1 || true
     done
     say "ok" "lane stopped"
