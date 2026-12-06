@@ -48,25 +48,32 @@ WORDS = (
 ).split()
 
 NEEDLE = "KESTREL-{}-LANTERN"
+# The DeepSeek tokenizer splits a word from its digits, so `word1234` is ~3.75
+# tokens. Measured on this fleet; the exact occupancy is re-read with
+# count_tokens anyway and `measure` rescales once if the estimate is off.
+TOKENS_PER_WORD = 3.75
 
 
 def build_prompt(tokens: int, rng: random.Random, needle: str | None) -> str:
-    """Unique filler prose sized by word count; ~1.32 model tokens per word."""
+    """Unique filler prose sized by word count at the measured token ratio."""
     nonce = "".join(rng.choice(string.ascii_uppercase + string.digits) for _ in range(12))
-    words = [f"{rng.choice(WORDS)}{rng.randint(0, 9999)}" for _ in range(int(tokens * 0.80))]
+    words = [f"{rng.choice(WORDS)}{rng.randint(0, 9999)}"
+             for _ in range(max(1, int(tokens / TOKENS_PER_WORD)))]
     if needle:
         at = int(len(words) * 0.62)
         words[at:at] = needle.split()
     words.insert(0, f"RUN-{nonce}")
     body = " ".join(words)
-    return f"{body}\n\nReply with the single word OK."
+    return (f"{body}\n\nThe passphrase buried in the text above has the form "
+            f"WORD-######-WORD. Reply with the exact passphrase and nothing else.")
 
 
 def count_tokens(base: str, text: str, timeout: float, model: str) -> int | None:
     payload = json.dumps({"model": model, "messages": [{"role": "user", "content": text}]}).encode()
     req = urllib.request.Request(
         f"{base}/v1/messages/count_tokens", data=payload,
-        headers={"content-type": "application/json"}, method="POST")
+        headers={"content-type": "application/json", "anthropic-version": "2023-06-01"},
+        method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read())
@@ -78,23 +85,41 @@ def count_tokens(base: str, text: str, timeout: float, model: str) -> int | None
     return None
 
 
-def stream_once(base: str, prompt: str, max_tokens: int, timeout: float, model: str) -> dict:
-    """One streaming request. Returns timings and the generated text."""
-    payload = json.dumps({
-        "model": model,
-        "prompt": prompt,
-        "max_tokens": max_tokens,
-        "temperature": 0,
-        "stream": True,
-    }).encode()
+def stream_once(base: str, prompt: str, max_tokens: int, timeout: float, model: str,
+                api: str = "completions") -> dict:
+    """One streaming request. Returns timings and the generated text.
+
+    api="chat" posts to /v1/chat/completions (the flare lane serves chat and
+    messages only; raw completions stop at once) and keeps reasoning separate
+    from the answer so the needle check reads the answer.
+    """
+    if api == "chat":
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": True,
+        }).encode()
+        url = f"{base}/v1/chat/completions"
+    else:
+        payload = json.dumps({
+            "model": model,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": True,
+        }).encode()
+        url = f"{base}/v1/completions"
     req = urllib.request.Request(
-        f"{base}/v1/completions", data=payload,
+        url, data=payload,
         headers={"content-type": "application/json", "accept": "text/event-stream"},
         method="POST")
     started = time.perf_counter()
     first = None
     chunks = 0
     text = []
+    reasoning = []
     usage = None
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
@@ -113,7 +138,18 @@ def stream_once(base: str, prompt: str, max_tokens: int, timeout: float, model: 
             if event.get("usage"):
                 usage = event["usage"]
             for choice in event.get("choices") or ():
-                piece = choice.get("text") or (choice.get("delta") or {}).get("content") or ""
+                delta = choice.get("delta") or {}
+                if api == "chat":
+                    piece = delta.get("content") or ""
+                    think = delta.get("reasoning_content") or ""
+                else:
+                    piece = choice.get("text") or delta.get("content") or ""
+                    think = ""
+                if think:
+                    if first is None:
+                        first = time.perf_counter()
+                    chunks += 1
+                    reasoning.append(think)
                 if not piece:
                     continue
                 if first is None:
@@ -130,6 +166,7 @@ def stream_once(base: str, prompt: str, max_tokens: int, timeout: float, model: 
         "decode_tokens": decode_tokens,
         "total_s": end - started,
         "text": "".join(text),
+        "reasoning": "".join(reasoning),
     }
 
 
@@ -139,11 +176,17 @@ def measure(base: str, tokens: int, args, rng) -> dict:
     prompt_tokens = count_tokens(base, prompt, args.timeout, args.model)
     if prompt_tokens is None and args.require_count:
         raise RuntimeError("count_tokens unavailable; pass --no-require-count to estimate")
+    if prompt_tokens is not None and abs(prompt_tokens - tokens) > 0.05 * tokens:
+        # One rescale rung: the word estimate is a fleet average, not this text's.
+        prompt = build_prompt(int(tokens * tokens / prompt_tokens), rng, needle)
+        prompt_tokens = count_tokens(base, prompt, args.timeout, args.model)
+        if prompt_tokens is None and args.require_count:
+            raise RuntimeError("count_tokens unavailable on rescale; pass --no-require-count to estimate")
     exact = prompt_tokens is not None
     prompt_tokens = prompt_tokens or int(len(prompt) / args.chars_per_token)
     row = {"target_tokens": tokens, "prompt_tokens": prompt_tokens, "exact_tokens": exact}
     try:
-        run = stream_once(base, prompt, args.max_tokens, args.timeout, args.model)
+        run = stream_once(base, prompt, args.max_tokens, args.timeout, args.model, args.api)
     except Exception as error:  # noqa: BLE001 - reported per rung
         row.update(error=str(error))
         return row
@@ -153,6 +196,8 @@ def measure(base: str, tokens: int, args, rng) -> dict:
     if needle:
         row["needle"] = needle
         row["needle_found"] = needle in run["text"]
+        if run.get("reasoning"):
+            row["needle_in_reasoning"] = needle in run["reasoning"]
     return row
 
 
@@ -168,7 +213,7 @@ def measure_concurrent(base: str, tokens: int, count: int, args, rng) -> dict:
         prompt_tokens = count_tokens(base, prompt, args.timeout, args.model) or int(len(prompt) / args.chars_per_token)
         barrier.wait()
         try:
-            run = stream_once(base, prompt, args.max_tokens, args.timeout, args.model)
+            run = stream_once(base, prompt, args.max_tokens, args.timeout, args.model, args.api)
         except Exception as error:  # noqa: BLE001
             with lock:
                 rows.append({"index": index, "prompt_tokens": prompt_tokens, "error": str(error)})
@@ -212,7 +257,13 @@ def print_ladder(rows: list[dict], mode: str) -> None:
         line = (f"{row['prompt_tokens']:>10} {row['ttft_s'] * 1000:>9.0f} "
                 f"{row['prefill_tps']:>12.0f} {row['decode_tps']:>11.2f} {row['decode_tokens']:>5}")
         if mode == "needle":
-            line += f"  {'PASS' if row.get('needle_found') else 'MISS'}"
+            if row.get("needle_found"):
+                mark = "PASS"
+            elif row.get("needle_in_reasoning"):
+                mark = "REASON"
+            else:
+                mark = "MISS"
+            line += f"  {mark}"
         print(line)
 
 
@@ -222,6 +273,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="DeepSeek-V4.1-Flash",
                         help="served model name sent in requests")
     parser.add_argument("--mode", choices=("ladder", "single", "concurrency", "needle"), default="ladder")
+    parser.add_argument("--api", choices=("completions", "chat"), default="completions",
+                        help="completions: /v1/completions (sglang); chat: /v1/chat/completions (flare)")
     parser.add_argument("--prompt-tokens", type=int, default=8192)
     parser.add_argument("--from", dest="start", type=int, default=1024)
     parser.add_argument("--to", type=int, default=16384)
