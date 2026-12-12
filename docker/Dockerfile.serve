@@ -28,7 +28,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ARG FLARE_REPO=https://github.com/NVIDIA/hyperflare-inference.git
 ARG FLARE_REF=main
 
-RUN git clone --depth 1 --branch "${FLARE_REF}" "${FLARE_REPO}" /src
+# `bin/hf-lane build` stages the build10M inference worktree at /ctx/flare-src;
+# the clone is only a fallback for a bare checkout. build10M is not on the
+# public upstream, so a plain clone cannot pin it.
+COPY . /ctx
+RUN set -eux; \
+    if [ -d /ctx/flare-src ]; then cp -a /ctx/flare-src /src; \
+    else git clone --depth 1 --branch "${FLARE_REF}" "${FLARE_REPO}" /src; fi
 
 WORKDIR /src
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from os import environ
 from pathlib import Path
@@ -241,11 +242,33 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Let an unregistered checkpoint directory declare its own serving window.
+
+    The 10M pack is the abliterated snapshot with only `config.json` changed
+    (YaRN factor 160 over the 65,536 original window). Everything else is
+    byte-identical, so the replacement keeps the base costs and takes its
+    context from the pack's own metadata instead of the recipe default.
+    """
+    try:
+        config = json.loads((Path(metadata) / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    text = config.get("text_config")
+    if not isinstance(text, dict):
+        text = config
+    limit = text.get("max_position_embeddings")
+    if type(limit) is not int or limit <= 0:
+        return None
+    return replace(replacement, context=limit)
+
+
 RECIPE = Recipe(
     name="deepseek41",
     served_model_name="DeepSeek-V4.1-Flash",
     prepare=prepare,
     usage=usage,
+    inspect_replacement=_inspect_replacement,
     speculative_methods=MappingProxyType({
         "dspark": SpeculativeMethod(MappingProxyType({
             world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (3, 4, 6)

@@ -72,6 +72,9 @@ from .weights import ModelWeights
 from .sm103 import SM103Config, packed_speculative_depth_shapes as _packed_speculative_depth_shapes
 from ignition.preparation.bootstrap import BasePreparationConfig
 
+# 160 x 65,536: the YaRN window the 10M pack bakes into the checkpoint config.
+MAX_CONTEXT = 10_485_760
+
 
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
@@ -290,8 +293,8 @@ class PreparationConfig(BasePreparationConfig):
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
         if error:
             raise ValueError(error)
-        if not PAGE_TOKENS <= self.context <= 1048576 or self.context % PAGE_TOKENS:
-            raise ValueError("DeepSeek context must be 128-aligned in [128,1048576]")
+        if not PAGE_TOKENS <= self.context <= MAX_CONTEXT or self.context % PAGE_TOKENS:
+            raise ValueError(f"DeepSeek context must be 128-aligned in [128,{MAX_CONTEXT}]")
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         if (self.sm103 is not None and self.sm103.prefill_staging is not None

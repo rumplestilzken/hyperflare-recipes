@@ -30,7 +30,7 @@ set -Eeuo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=/dev/null
-[[ -f $ROOT/conf/lane.env ]] && source "$ROOT/conf/lane.env"
+[[ -f ${LANE_ENV:-$ROOT/conf/lane.env} ]] && source "${LANE_ENV:-$ROOT/conf/lane.env}"
 
 CONTROL_NAME=hf-controller
 AGENT_NAME=hf-agent
@@ -47,7 +47,7 @@ die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
 
 need_env() {
     local missing=()
-    for v in NODES SSH_USER SERVE_IMAGE PREPARE_IMAGE CORE CORE_DIR HF_HOME AGENT_CACHE HTTP_PORT MODEL_REPO MODEL_REV; do
+    for v in NODES SSH_USER SERVE_IMAGE PREPARE_IMAGE CORE CORE_DIR HF_HOME AGENT_CACHE HTTP_PORT MODEL_REPO MODEL_REV ALIAS; do
         [[ -n ${!v:-} ]] || missing+=("$v")
     done
     (( ${#missing[@]} == 0 )) || die "conf/lane.env is missing: ${missing[*]}"
@@ -251,17 +251,36 @@ cmd_build() {
     # Dockerfile on `-f` together with a stdin context, so stage the context on
     # the builder and build from that absolute directory either way.
     if on_node "$builder" docker buildx version >/dev/null 2>&1; then build_sub="buildx build --load"; else build_sub="build"; fi
-    ctx="$AGENT_CACHE/build-$$"
+    # Build context lives on the builder's HOST filesystem. AGENT_CACHE is the
+    # container path (/home/flare/...), which the host user cannot create; use
+    # the host side of the same mount instead.
+    ctx=${BUILD_CTX_DIR:-/home/$SSH_USER/.cache/flare/build}-$$
+    # The engine source is staged from the local build10M worktree, not cloned:
+    # build10M lives on the private Gitea mirror and a shallow `--branch` clone
+    # of the public upstream cannot reach it. Dockerfile.serve copies
+    # /ctx/flare-src when present and only falls back to a clone when it is not.
+    local flare_src=${FLARE_SRC:-$ROOT/../hyperflare-inference-ref}
 
     say "build" "staging context on $builder from $(hostname -s)"
     on_node "$builder" "rm -rf $ctx && mkdir -p $ctx"
     tar -C "$ROOT" --exclude=./.git --exclude=./.venv --exclude=__pycache__ --exclude='*.pyc' -cf - . \
         | on_node "$builder" "tar -x -C $ctx"
+    if [[ -d $flare_src ]]; then
+        say "build" "staging engine source from $flare_src"
+        on_node "$builder" "mkdir -p $ctx/flare-src"
+        tar -C "$flare_src" --exclude=./.git --exclude=./target --exclude=__pycache__ --exclude='*.pyc' -cf - . \
+            | on_node "$builder" "tar -x -C $ctx/flare-src"
+    else
+        warn "no engine worktree at $flare_src; the serve build will clone FLARE_REPO/FLARE_REF instead"
+    fi
 
     if (( ! only_prepare )); then
         say "build" "serve image ($builder_arch)"
         on_node "$builder" docker $build_sub --network host -f "$ctx/docker/Dockerfile.serve" -t "$SERVE_IMAGE" \
             --build-arg "FLARE_REF=${FLARE_REF:-main}" "$ctx"
+        # Dockerfile.prepare copies the flare binary from this tag; without it the
+        # prepare image keeps a stale donor built from a different source tree.
+        on_node "$builder" docker tag "$SERVE_IMAGE" hyperflare-lane:local
     fi
 
     say "build" "prepare image (slow: torch + flashinfer)"
@@ -296,12 +315,24 @@ cmd_build() {
     elif [[ $builder_arch != $(uname -m) ]]; then
         # Orbit control is architecture-independent and runs no ranks, so the
         # controller gets a native image rather than emulating an arm64 one.
+        # Stage a local context too: the Dockerfile copies /ctx/flare-src when
+        # present, and the controller must match the builder's build10M tree.
         say "build" "controller image on $(hostname -s) ($(uname -m), no RoCE)"
-        if docker buildx version >/dev/null 2>&1; then
-            docker buildx build --load --network host -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
-        else
-            docker build --network host -f "$ROOT/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$ROOT"
+        local cctx
+        cctx=$(mktemp -d)
+        tar -C "$ROOT" --exclude=./.git --exclude=./.venv --exclude=__pycache__ --exclude='*.pyc' -cf - . \
+            | tar -x -C "$cctx"
+        if [[ -d $flare_src ]]; then
+            mkdir -p "$cctx/flare-src"
+            tar -C "$flare_src" --exclude=./.git --exclude=./target --exclude=__pycache__ --exclude='*.pyc' -cf - . \
+                | tar -x -C "$cctx/flare-src"
         fi
+        if docker buildx version >/dev/null 2>&1; then
+            docker buildx build --load --network host -f "$cctx/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$cctx"
+        else
+            docker build --network host -f "$cctx/docker/Dockerfile.serve" -t "$CONTROLLER_IMAGE" "$cctx"
+        fi
+        rm -rf "$cctx"
     else
         CONTROLLER_IMAGE=$SERVE_IMAGE
     fi
@@ -880,7 +911,9 @@ cmd_prep() {
     need_env
     require_controller
     ensure_dirs
-    local ranks=${RANKS:-4} chunk=${CHUNK:-4096} conc=${MAX_CONCURRENCY}
+    local ranks=${RANKS:-4} chunk=${CHUNK:-4096}
+    local conc=${EXPORT_CONCURRENCY:-$MAX_CONCURRENCY}
+    local model=${EXPORT_MODEL:-$ALIAS}
     # The rendezvous must be a literal IPv4 (inet_aton), reachable from the peers
     # on the fast cluster subnet. The hostname resolves to tailscale from a peer,
     # so derive rank zero's 10.0.0.x address unless RENDEZVOUS_HOST overrides it.
@@ -893,7 +926,7 @@ cmd_prep() {
     local dry=0
     [[ ${1:-} == --dry-run ]] && dry=1
 
-    local export_cmd="/work/.venv/bin/ignition export $ALIAS --ranks $ranks --rendezvous $rv --gpus 0 --max-concurrency $conc --prefill-chunk-size $chunk"
+    local export_cmd="/work/.venv/bin/ignition export $(printf %q "$model") --ranks $ranks --rendezvous $rv --gpus 0 --max-concurrency $conc --prefill-chunk-size $chunk"
     if (( dry )); then
         say "prep" "DRY RUN — nothing starts"
         echo "token:  ~/.config/flare/agent.token (>=32B, 600, identical on all nodes)"
@@ -910,7 +943,7 @@ cmd_prep() {
     fi
     ensure_token
 
-    say "prep" "export $ALIAS at TP$ranks, chunk $chunk, concurrency $conc"
+    say "prep" "export $(basename "$model") at TP$ranks, chunk $chunk, concurrency $conc"
     say "prep" "peers join rank zero at $rv"
 
     # Peers (ranks 1..N-1) run detached; each blocks at the rendezvous until rank
