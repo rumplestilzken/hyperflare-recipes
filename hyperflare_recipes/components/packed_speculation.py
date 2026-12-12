@@ -51,7 +51,7 @@ class PreparedPackedSpeculativeRound:
             if not getattr(s, "distribution_confidence", False):
                 raise ValueError("packed GPU verification without a confidence head requires vocabulary-parallel distribution confidence")
             self.confidence_head = None
-        validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)
+        validation_input = torch.empty((2, (o.requests.capacity + 7) // 8 * 8), dtype=torch.bfloat16, device=device)
         self.validation_shape = tuple(validation_input.shape)
         self.validation = PreparedAllReduce(validation_input, torch.empty_like(validation_input),
             runtime=o.collectives["runtime"], coordinator=o.collectives["coordinator"],
