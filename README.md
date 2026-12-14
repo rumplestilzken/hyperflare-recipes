@@ -94,13 +94,43 @@ def main(argv=None) -> int:
 ## Local fleet lane
 
 This fork carries a four-DGX-Spark serving lane for
-`deepseek-v4.1-flash-abliterated` at TP4: the checkpoint is declared in the
-`deepseek41` recipe, the prefill chunk default is 8192, and the operating
-procedure, container images, monitor, and bench live beside it.
+`deepseek-v4.1-flash-abliterated` at TP4. The base fleet lane keeps its own
+profile; the 10M profile is `conf/lane.10m.env`, which pins `CHUNK=2048`,
+`MAX_CONCURRENCY=1`, `EXPORT_CONCURRENCY=1`, and a page pool sized for one full
+10.49M context. The serving engine is upstream `206ba5f0`; the project changes
+are recipe-side.
 
+### 10M cold single — verified 2026-12-13
+
+One cold request, no warm-up, no self-test, no staged prefixes, and
+`cached_tokens=0`:
+
+| Field | Result |
+| --- | --- |
+| Prompt | **10,350,539 tokens** |
+| Completion | **610 tokens** |
+| TTFT | **10,690.23 s** — 2 h 58 m 10 s |
+| Wall | **10,705.08 s** — 2 h 58 m 25 s |
+| Decode | **14.85 s**, **41.0 tok/s** |
+| Needle | line **184,819** of 369,640 — **HIT** |
+| Passkey | **`ZQ7-L952EU`** |
+| Peak spark1 | **91 °C** ACPI at **1600 MHz** |
+| Guard | no trip; 43,200 s time guard unused |
+
+The full 1800 MHz attempt was cut at **92 °C after 2,134,016 tokens**; the
+successful full run used 1600 MHz. This is a reach/needle result, not the full
+three-gate acceptance in the pack spec: the 20-line table transcription and
+tool-call JSON were not sent. The prompt also landed 135,221 tokens under the
+10,485,760 ceiling to leave output headroom.
+
+- [10M cold single report](docs/10m-final-report.md) — engine architecture,
+  exact changes, evidence, and remaining work.
+- [10M pack spec](docs/10m-pack-spec.md) — plan and final status.
 - [Fleet runbook](docs/fleet-runbook.md) — build, pair, prepare, start, stop, watch.
 - [10M lane](docs/10m-lane.md) — the concurrency cost of a 10.49M context.
 - [Engram review](docs/engram-review.md) — what the disk-table path costs at depth.
+
+For the base fleet lane:
 
 ```sh
 cp conf/lane.env.example conf/lane.env && $EDITOR conf/lane.env
@@ -108,6 +138,19 @@ bin/hf-bringup.sh check          # preflight only
 bin/hf-bringup.sh                # download, build, export, serve, monitors
 bin/hf-teardown.sh               # evidence bundle, then stop
 ```
+
+For the 10M lane:
+
+```sh
+LANE_ENV=conf/lane.10m.env bin/hf-lane up
+python3 tools/needle_staged/run_10m_single.py \
+  --target 10470000 --tpw 1.18 --max-tokens 768 \
+  --budget 43200 --read-timeout 43200 --abort-temp 95
+```
+
+The portable cold runner is `tools/needle_staged/run_10m_single.py`; raw
+evidence is
+`/home/nick/dev-data/hermes/hyperflare-bench/needle-10m-single-20261213-173700/results.json`.
 
 ## Licensing and contributions
 
