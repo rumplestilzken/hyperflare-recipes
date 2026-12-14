@@ -152,17 +152,31 @@ The portable cold runner is `tools/needle_staged/run_10m_single.py`; raw
 evidence is
 `/home/nick/dev-data/hermes/hyperflare-bench/needle-10m-single-20261213-173700/results.json`.
 
-### Downloading the packed core before rebuilding
+### Downloading and uploading the packed core
 
-The core is published at `rumplestilzken/dsv41f-ablit-tp4-10m-b2048`. Try the
-Hub first; if the repository still has no committed core, the tool exits 2 and
-`hf-lane prep` remains the fallback.
+The packed core is published at
+`rumplestilzken/dsv41f-ablit-tp4-10m-b2048`. A packed Flare core is a single
+extensionless file, not a `.safetensors`; the 10M file is
+`dsv41f-ablit-tp4-10m-b2048`.
+
+Because the 506.2 GB core is above Hugging Face's 500 GB per-file hard limit,
+`tools/upload_packed_core.py` publishes it as ordered parts plus a final
+manifest. The manifest carries the whole-file SHA-256 and each part's size and
+SHA-256. The downloader reassembles the parts into one core, verifies the whole
+hash, and installs atomically.
 
 ```sh
+# plan and inspect remote state; no hashing or upload
+python3 tools/upload_packed_core.py --check
+
+# upload parts and then the manifest; resumable
+python3 tools/upload_packed_core.py \
+  --token-file ~/.cache/huggingface/token.write
+
 # metadata only; no large transfer
 python3 tools/download_packed_core.py --check
 
-# download to the default core path; resumes via the Hub staging tree
+# download and reassemble to the default core path
 python3 tools/download_packed_core.py \
   --token-file ~/.cache/huggingface/token.write
 
@@ -171,14 +185,18 @@ python3 tools/download_packed_core.py --check
 python3 tools/download_packed_core.py --force
 ```
 
-The tool resolves `main` to a commit, selects `model.safetensors` for a
-payload-format primary (or the largest non-metadata file for an extensionless
-packed Flare core), verifies the Hub's LFS size and SHA-256 when supplied, and
-installs atomically at
-`/home/nick/flare-runtime/dsv41f-ablit-tp4-10m-b2048`. It refuses to overwrite
-an existing mismatched core without `--force`, and leaves a resumable
-`.hf-stage` directory after an interrupted transfer. A sidecar
-`<core>.source.json` records the repository, commit, filename, size, and hash.
+The uploader reads the source once to build the manifest, then splits and
+uploads one part at a time. Completed parts are deleted locally; an interrupted
+part is retained for a verified resume. The downloader streams each downloaded
+part into a `.hf-partial` file, so it needs room for the assembled core plus one
+part, not all parts at once. It refuses to overwrite an existing mismatched core
+without `--force`; a sidecar `<core>.source.json` records the repository,
+commit, manifest, filename, size, and hash.
+
+The tool resolves `main` to a commit and selects `model.safetensors` for a
+payload-format primary, or the largest non-metadata file for an extensionless
+packed Flare core. If the repository has parts but no manifest, it reports an
+incomplete upload rather than downloading one part as if it were the core.
 
 ## Licensing and contributions
 
