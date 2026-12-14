@@ -114,7 +114,7 @@ One cold request, no warm-up, no self-test, no staged prefixes, and
 | Decode | **14.85 s**, **41.0 tok/s** |
 | Needle | line **184,819** of 369,640 — **HIT** |
 | Passkey | **`ZQ7-L952EU`** |
-| Peak spark1 | **91 °C** ACPI at **1600 MHz** |
+| Peak spark1 | **91 °C** ACPI; **1579–1586 MHz** under the 1600 MHz lock |
 | Guard | no trip; 43,200 s time guard unused |
 
 The full 1800 MHz attempt was cut at **92 °C after 2,134,016 tokens**; the

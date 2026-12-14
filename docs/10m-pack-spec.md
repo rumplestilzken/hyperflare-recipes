@@ -455,9 +455,10 @@ work landed; the export did not.
 **Next lever**
 Disable packed speculation for the one-turn 10M export (then the validation
 AllReduce that exceeds the runtime's 16-byte pack capacity is not built), or
-raise that collective capacity. The needle ladder has not run; no core was
-written. `conf/lane.10m.env` is left at `EXPORT_CONCURRENCY=1` (uncommitted
-one-line change from the committed `8f19d62`).
+raise that collective capacity. **At this point in the record** the needle ladder
+had not run and no core had been written; the `f5a7334` fix and the runs below
+superseded this paragraph. `conf/lane.10m.env` was left at
+`EXPORT_CONCURRENCY=1` (uncommitted one-line change from `8f19d62`).
 
 ## Final status — 2026-12-13 3:35 PM EST
 
