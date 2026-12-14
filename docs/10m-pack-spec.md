@@ -1,7 +1,8 @@
 # The 10M pack — one 10,485,760-token turn on abliterated 1017
 
-**Draft v0.2 — 2026-12-11 08:52 PM EST.** Nothing here has been built, exported,
-or booted. This is the plan for review; execution waits on your word.
+**v1.0 — 2026-12-13 3:35 PM EST.** The pack, core, and cold single-shot lane are
+built and served; the needle gate passed at 10,350,539 prompt tokens. This was
+not the full three-gate acceptance in §1 — see “Final status” at the end.
 
 **Locked 12-11:** core lives on spark1 in `/home/nick/flare-runtime/`; prior
 cores are deleted; both run modes are in scope (single shot and staged with
@@ -417,3 +418,113 @@ heat margin, not reach.
 | `docs/10m-pack-spec.md` | this file |
 | engine (`hyperflare-inference-ref`) | **none for Path A**; the context cap and hook are recipe-side |
 | checkpoint | patched `config.json` only; shards untouched |
+
+## Night status — 2026-12-11 10:07 PM EST
+
+Stopped cleanly with no containers running on any Spark. The images and cache
+work landed; the export did not.
+
+**Built and verified**
+- `hyperflare-prepare:local` (new recipe: pack declares `context=10,485,760`;
+  1M pack still resolves to `1,048,576`) on all four nodes.
+- `hyperflare-lane:local` new serve image on all four nodes.
+- Native `hyperflare-controller:local` built on orch (`0086c9870ff8`), fixing
+  the `docker.sock` permission failure by building under `sg docker`.
+- All four nodes: `sync` + `drop_caches` via sudo askpass. MemAvailable went
+  from 23–35 GiB to ~120 GiB; Cached ~0.2–0.3 GiB. The SGLang page cache was
+  the missing memory; cgroup accounting had understated it.
+
+**Export attempts (TP4, chunk 2048, concurrency 1)**
+1. Export at concurrency 3 failed in forward compilation: 19,600 MiB host
+   memory available vs 17,408 MiB headroom; 15 missing forwards, no capacity
+   for a compiler. The c=3 plan also guaranteed only 7,877,760 tokens.
+2. Export at concurrency 1 (correct: `guaranteed_tokens` exactly 10,485,760,
+   headroom 1 GiB) loaded weights and allocated state, then failed in
+   `_prepare_speculation_catalog` with:
+
+   `ValueError: RoCE reductions require contiguous BF16 16-byte packs within the runtime's capacity`
+
+   at `hyperflare_recipes/components/collectives.py:427`, via
+   `PreparedAllReduce` in `components/packed_speculation.py:56`.
+
+3. Retried after clearing the root-owned `kernels/forwards` and
+   `kernels/triton` caches; same speculation-catalog error. This is a real
+   10M packed-speculation capacity limit, not a stale cache and not host OOM.
+
+**Next lever**
+Disable packed speculation for the one-turn 10M export (then the validation
+AllReduce that exceeds the runtime's 16-byte pack capacity is not built), or
+raise that collective capacity. The needle ladder has not run; no core was
+written. `conf/lane.10m.env` is left at `EXPORT_CONCURRENCY=1` (uncommitted
+one-line change from the committed `8f19d62`).
+
+## Final status — 2026-12-13 3:35 PM EST
+
+The packed-speculation fix (`f5a7334`) cleared the export. The 472 GiB core was
+built and served, and a cold single-shot request completed without warm-up,
+self-test, or staged prefixes.
+
+**Run result**
+
+| Field | Value |
+| --- | --- |
+| Request | one `/v1/chat/completions`, `stream=true`, `temperature=0`, `max_tokens=768` |
+| Prompt tokens | **10,350,539** |
+| Cached tokens | **0** |
+| Completion tokens | **610** |
+| Target | 10,470,000 estimated |
+| Context ceiling | 10,485,760 |
+| TTFT | **10,690.23 s** (2 h 58 m 10 s) |
+| Wall | **10,705.08 s** (2 h 58 m 25 s) |
+| Decode | **14.85 s**, **41.0 tok/s** |
+| Needle | line **184,819** of 369,640 — **50.0%** |
+| Passkey | **`ZQ7-L952EU`** — HIT |
+| spark1 peak | **91 °C** ACPI, GPU 73 °C |
+| Other peaks | spark2 87 °C, spark3 85 °C, spark4 82 °C |
+| Guard | no trip; minimum spark1 `MemAvailable` 23,229 MiB |
+| Clocks | **1600 MHz** locked on all four |
+| Time guard | 43,200 s, unused |
+
+The model's final answer began with `ZQ7-L952EU` and placed the record between
+Record 184819 and Record 184820.
+
+**What this proves**
+
+- A single request can cold-prefill **10.35M tokens** on four Sparks at TP4
+  with `cached_tokens=0`, no warm-up, no self-test, and no staged prefix.
+- The 10M-ish context works through the OpenAI-compatible API and returns the
+  correct needle at 50% depth.
+- The lane survives the run: no node reset, no heat-guard trip, no OOM. The
+  final `spark1` peak was 91 °C at 1600 MHz.
+- Average prefill was **968 tok/s** (10,350,539 / 10,690.23), well below the
+  3.5–4.2k tok/s short-context number; long-context attention dominates the
+  wall time. The run took **2 h 58 m**, not the 43–50 minutes projected in
+  §2.8.
+
+**What this does not prove**
+
+- It is **not** the three-gate acceptance in §1. Only the needle was present;
+  the 20-line table transcription and tool-call JSON were not sent.
+- It did **not** land exactly at 10,485,760. It landed 135,221 tokens under,
+  leaving room for the 768-token output and estimator error.
+- It did **not** run at 1800 MHz. The 1800 MHz attempt was cut at 92 °C after
+  2,134,016 tokens; the successful full run used 1600 MHz and peaked at 91 °C.
+- It does not qualify multi-turn reuse, concurrent requests, restart/reload, or
+  a second 10M request against the retained prefix.
+
+**Next**
+
+1. Decide whether needle-only is the acceptance gate or run the full §1
+   three-gate request (needle + exact 20-line table + tool-call JSON).
+2. If exact ceiling is required, drive the target with the served tokenizer to
+   within ±256 of 10,485,760 minus the output budget; do not cross it.
+3. Decide 1600 MHz as the operational clock or qualify 1800 with a real thermal
+   margin. Do not claim 1800 from the short 1M run.
+4. Keep the lane profile at `EXPORT_CONCURRENCY=1`; c=3 caps the guaranteed
+   context at 7.83M and leaves too little host memory for forward compilers.
+5. DCP2/4 remains optional engine work; it buys prefill speed and heat margin,
+   not reach.
+
+The detailed architecture and change report is
+[`docs/10m-final-report.md`](10m-final-report.md). Raw evidence is
+`/home/nick/dev-data/hermes/hyperflare-bench/needle-10m-single-20261213-173700/results.json`.
