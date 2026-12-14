@@ -198,6 +198,15 @@ payload-format primary, or the largest non-metadata file for an extensionless
 packed Flare core. If the repository has parts but no manifest, it reports an
 incomplete upload rather than downloading one part as if it were the core.
 
+`bin/hf-lane up` applies the same rule automatically: if `CORE` is missing on
+rank zero, it copies `tools/download_packed_core.py` to that node and downloads
+the repository named by `CORE_REPO` before starting any agent. The public core
+needs no token; set `HF_DOWNLOAD_TOKEN_FILE` for a private repository and
+`HF_DOWNLOAD_PYTHON` to a Python on rank zero that has `huggingface_hub`. A
+`--dry-run` only warns about a missing core. If the remote repository has no
+complete manifest, `up` stops and points at `bin/hf-lane prep`; it never serves
+a partially downloaded core.
+
 ## Licensing and contributions
 
 Project code is licensed under [Apache 2.0](LICENSE). Contributions require the

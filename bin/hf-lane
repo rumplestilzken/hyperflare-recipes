@@ -12,7 +12,8 @@
 #   bin/hf-lane build            build both images on spark1 and ship them
 #   bin/hf-lane build --prepare-only   rebuild and ship only the prepare image
 #   bin/hf-lane pair             pair the node agents (once)
-#   bin/hf-lane up [--dry-run]   agents, then the serving group, then wait for /health
+#   bin/hf-lane ensure-core      download the published core on rank zero if missing
+#   bin/hf-lane up [--dry-run]   fetch the core if missing, then agents and serving group
 #   bin/hf-lane down             stop the group, then the agents
 #   bin/hf-lane status           group state, per-rank health, memory, engram counters
 #   bin/hf-lane monitor          continuous status with alert thresholds
@@ -158,6 +159,50 @@ ensure_dirs() {
     for node in "${NODES[@]}"; do
         on_node "$node" "mkdir -p $(printf %q "$CORE_DIR") $(printf %q "$AGENT_CACHE")" 2>/dev/null || true
     done
+}
+
+ensure_core() {
+    # The controller has no copy of the core. Download it on rank zero before
+    # any agent starts, so a fresh node/lane can serve from the published core
+    # without a rebuild. The uploader and downloader are credential-free for the
+    # public repository; an optional token file is only needed for private repos.
+    local node
+    node=$(rank0)
+    if on_node "$node" "test -s $(printf %q "$CORE")"; then
+        say "up" "core present on $node"
+        return 0
+    fi
+    [[ -n ${CORE_REPO:-} ]] \
+        || die "core missing on $node and CORE_REPO is unset; set CORE_REPO in ${LANE_ENV:-conf/lane.env} or run bin/hf-lane prep"
+
+    local remote_dir=/home/${SSH_USER}/flare-runtime/tools
+    local remote_script=$remote_dir/download_packed_core.py
+    local log=$RUN_DIR/core-download.log
+    local py=${HF_DOWNLOAD_PYTHON:-/home/${SSH_USER}/.venvs/hf-download/bin/python}
+
+    say "up" "core missing on $node; downloading $CORE_REPO"
+    on_node "$node" "mkdir -p $(printf %q "$remote_dir")"
+    scp -q -o BatchMode=yes -o ConnectTimeout=8 \
+        "$ROOT/tools/download_packed_core.py" "$SSH_USER@$node:$remote_script" \
+        || die "$node: could not copy the core downloader"
+
+    if ! on_node "$node" "test -x $(printf %q "$py")"; then
+        py=python3
+        on_node "$node" "python3 -c 'import huggingface_hub'" \
+            || die "$node: python has no huggingface_hub; set HF_DOWNLOAD_PYTHON to a venv with it, e.g. python3 -m venv ~/.venvs/hf-download && ~/.venvs/hf-download/bin/pip install huggingface_hub"
+    fi
+
+    local -a args=(--repo "$CORE_REPO" --dest "$CORE")
+    [[ -n ${HF_DOWNLOAD_TOKEN_FILE:-} ]] && args+=(--token-file "$HF_DOWNLOAD_TOKEN_FILE")
+    local cmd
+    cmd=$(printf '%q ' "$py" "$remote_script" "${args[@]}")
+    say "up" "downloading core on $node (log $log)"
+    if ! on_node "$node" "env HF_XET_HIGH_PERFORMANCE=1 $cmd" 2>&1 | tee -a "$log"; then
+        die "$node: core download failed; inspect $log, or run bin/hf-lane prep"
+    fi
+    on_node "$node" "test -s $(printf %q "$CORE")" \
+        || die "$node: downloader finished but $CORE is missing"
+    say "ok" "core downloaded on $node"
 }
 
 container_up() { # container_up NODE NAME
@@ -515,12 +560,28 @@ mask_unused_fabric() {
     done
 }
 
+cmd_ensure_core() {
+    need_env
+    require_controller
+    ensure_dirs
+    ensure_core
+}
+
 cmd_up() {
     need_env
     require_controller
     ensure_dirs
     local dry=0
     [[ ${1:-} == --dry-run ]] && dry=1
+
+    if (( dry )); then
+        on_node "$(rank0)" "test -s $(printf %q "$CORE")" 2>/dev/null \
+            || warn "core missing on $(rank0); a real up will download it from ${CORE_REPO:-<unset>}"
+    else
+        # A fresh node has no core. Fetch the published parts before starting
+        # agents; the controller itself never holds the 471 GiB payload.
+        ensure_core
+    fi
 
     say "up" "agents"
     # A crashed run strands ~110 GiB of page cache on EVERY node, and the kernel
@@ -1009,6 +1070,7 @@ main() {
         check) cmd_check "$@" ;;
         build) cmd_build "$@" ;;
         pair) cmd_pair "$@" ;;
+        ensure-core) cmd_ensure_core "$@" ;;
         up) cmd_up "$@" ;;
         down) cmd_down "$@" ;;
         status) cmd_status "$@" ;;

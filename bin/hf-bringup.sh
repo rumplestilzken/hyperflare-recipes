@@ -15,14 +15,18 @@
 #
 # Every step is idempotent: cached artifacts are reused, running agents are left
 # running, and an existing core is not rebuilt unless --force-prep is given.
+# If the core is absent, it is downloaded from CORE_REPO before any export.
 #
-# Run on the controller host (orch). Requires conf/lane.env.
+# Run on the controller host (orch). Requires conf/lane.env; set
+# LANE_ENV=conf/lane.10m.env for the 10M lane.
 
 set -Eeuo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+LANE_ENV=${LANE_ENV:-$ROOT/conf/lane.env}
+export LANE_ENV
 # shellcheck source=/dev/null
-source "$ROOT/conf/lane.env"
+source "$LANE_ENV"
 
 LANE=$ROOT/bin/hf-lane
 STAMP=$(date +%Y%m%dT%H%M%S)
@@ -40,7 +44,7 @@ for arg in "$@"; do
         --no-serve) NO_SERVE=1 ;;
         --validate) VALIDATE=1 ;;
         --dry-run) DRY=1 ;;
-        -h|--help) sed -n '3,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '3,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
@@ -144,10 +148,19 @@ fi
 
 step "core"
 # The core lives on rank zero; the controller is not required to have one.
-if ssh -o BatchMode=yes "$SSH_USER@${NODES[0]}" "test -d $(printf %q "$CORE")" 2>/dev/null && (( ! FORCE_PREP )); then
-    info "core present on ${NODES[0]} at $CORE (--force-prep to rebuild)"
-else
+# It is a file for the 10M pack (a directory for older exported cores), so test
+# for existence rather than type. If absent, fetch the published core before
+# falling back to the long export. --force-prep deliberately rebuilds.
+if (( FORCE_PREP )); then
     info "exporting TP4 core, chunk ${CHUNK:-8192}, concurrency $MAX_CONCURRENCY — this is the long step"
+    run "$LANE" prep --ranks 4 || die "export failed; see $RUN_DIR/join.*.log"
+elif ssh -o BatchMode=yes "$SSH_USER@${NODES[0]}" "test -e $(printf %q "$CORE")" 2>/dev/null; then
+    info "core present on ${NODES[0]} at $CORE (--force-prep to rebuild)"
+elif [[ -n ${CORE_REPO:-} ]]; then
+    info "core missing on ${NODES[0]}; fetching published core from $CORE_REPO"
+    run "$LANE" ensure-core || die "core download failed; rerun with --force-prep to rebuild"
+else
+    info "core missing on ${NODES[0]} and CORE_REPO is unset; exporting TP4 core, chunk ${CHUNK:-8192}, concurrency $MAX_CONCURRENCY — this is the long step"
     run "$LANE" prep --ranks 4 || die "export failed; see $RUN_DIR/join.*.log"
 fi
 

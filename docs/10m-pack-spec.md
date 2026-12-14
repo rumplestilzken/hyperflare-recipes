@@ -260,6 +260,7 @@ LANE_ENV=conf/lane.10m.env bin/hf-lane prep --ranks 4
 ```bash
 LANE_ENV=conf/lane.10m.env bin/hf-lane up
 ```
+If the core is absent on rank zero, `up` downloads `CORE_REPO` there first.
 
 - Health poll is 2,400 s cold; poll `/health` yourself (the `sparkrun` lesson:
   exit 0 is not health).

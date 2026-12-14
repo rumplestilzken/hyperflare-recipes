@@ -116,7 +116,7 @@ and the context ceiling. **Changing any of them means a new export.**
 
 ```sh
 bin/hf-lane up --dry-run         # print placement and flags, start nothing
-bin/hf-lane up                   # agents, group, then wait for /health
+bin/hf-lane up                   # fetch the core if missing, then agents/group and /health
 bin/hf-lane down                 # stop the group, then the agents
 ```
 
