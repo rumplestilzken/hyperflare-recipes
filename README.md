@@ -152,6 +152,34 @@ The portable cold runner is `tools/needle_staged/run_10m_single.py`; raw
 evidence is
 `/home/nick/dev-data/hermes/hyperflare-bench/needle-10m-single-20261213-173700/results.json`.
 
+### Downloading the packed core before rebuilding
+
+The core is published at `rumplestilzken/dsv41f-ablit-tp4-10m-b2048`. Try the
+Hub first; if the repository still has no committed core, the tool exits 2 and
+`hf-lane prep` remains the fallback.
+
+```sh
+# metadata only; no large transfer
+python3 tools/download_packed_core.py --check
+
+# download to the default core path; resumes via the Hub staging tree
+python3 tools/download_packed_core.py \
+  --token-file ~/.cache/huggingface/token.write
+
+# check a finished download or allow a deliberate replacement
+python3 tools/download_packed_core.py --check
+python3 tools/download_packed_core.py --force
+```
+
+The tool resolves `main` to a commit, selects `model.safetensors` for a
+payload-format primary (or the largest non-metadata file for an extensionless
+packed Flare core), verifies the Hub's LFS size and SHA-256 when supplied, and
+installs atomically at
+`/home/nick/flare-runtime/dsv41f-ablit-tp4-10m-b2048`. It refuses to overwrite
+an existing mismatched core without `--force`, and leaves a resumable
+`.hf-stage` directory after an interrupted transfer. A sidecar
+`<core>.source.json` records the repository, commit, filename, size, and hash.
+
 ## Licensing and contributions
 
 Project code is licensed under [Apache 2.0](LICENSE). Contributions require the
