@@ -142,6 +142,7 @@ bin/hf-teardown.sh               # evidence bundle, then stop
 For the 10M lane:
 
 ```sh
+cp conf/lane.10m.env.example conf/lane.10m.env && $EDITOR conf/lane.10m.env
 LANE_ENV=conf/lane.10m.env bin/hf-lane up
 python3 tools/needle_staged/run_10m_single.py \
   --target 10470000 --tpw 1.18 --max-tokens 768 \

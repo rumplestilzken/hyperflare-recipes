@@ -11,3 +11,9 @@ __pycache__/
 /dist/
 /cufile.log
 /.claude/worktrees/
+
+# Local lane profiles carry hostnames, usernames, and absolute paths. The
+# checked-in .example files are the templates; working copies stay local.
+.env
+conf/*.env
+!conf/*.env.example
