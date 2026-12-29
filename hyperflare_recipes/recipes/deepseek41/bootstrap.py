@@ -71,6 +71,9 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+# 160 x 65,536: the YaRN window a 10M checkpoint pack declares in its config.json.
+MAX_CONTEXT = 10_485_760
+
 from hyperflare_recipes.components.packed_prefill import (
     has_terminal_prefill_op,
     packed_prefill_graph_name,
@@ -402,8 +405,8 @@ class PreparationConfig(BasePreparationConfig):
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
         if error:
             raise ValueError(error)
-        if not PAGE_TOKENS <= self.context <= 1048576 or self.context % PAGE_TOKENS:
-            raise ValueError("DeepSeek context must be 128-aligned in [128,1048576]")
+        if not PAGE_TOKENS <= self.context <= MAX_CONTEXT or self.context % PAGE_TOKENS:
+            raise ValueError(f"DeepSeek context must be 128-aligned in [128,{MAX_CONTEXT}]")
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         if (self.sm103 is not None and self.sm103.prefill_staging is not None

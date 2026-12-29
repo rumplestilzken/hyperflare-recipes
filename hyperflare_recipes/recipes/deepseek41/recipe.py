@@ -718,6 +718,13 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
             quant = raw.get("quantization_config") if isinstance(raw, dict) else None
             if isinstance(quant, dict) and str(quant.get("quant_method", "")).lower() == "mxfp4_csf":
                 return DeepSeek41Checkpoint(**base_fields, preencoded_mxfp4_csf=True)
+            # A 10M pack declares its serving window (YaRN x160) in its own config.json;
+            # the preparation follows the limit the checkpoint declares.
+            if isinstance(raw, dict):
+                text = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
+                limit = text.get("max_position_embeddings")
+                if type(limit) is int and limit > 1_048_576:
+                    return replace(replacement, context=limit)
         return None
     non_moe_bytes = max(
         0,
