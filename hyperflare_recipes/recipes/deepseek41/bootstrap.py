@@ -71,8 +71,9 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-# 160 x 65,536: the YaRN window a 10M checkpoint pack declares in its config.json.
-MAX_CONTEXT = 10_485_760
+# 320 x 65,536: the YaRN window a 20M checkpoint pack declares in its config.json
+# (the 10M lane's 160 x 65,536 = 10,485,760 is under it).
+MAX_CONTEXT = 20_971_520
 
 from hyperflare_recipes.components.packed_prefill import (
     has_terminal_prefill_op,
